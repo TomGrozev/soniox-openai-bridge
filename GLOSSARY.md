@@ -19,3 +19,11 @@ _Avoid_: turn, message
 **Played position**:
 How much of an **Omnio output** the user has heard, in seconds, which the bridge reports to **Omnio**.
 _Avoid_: truncation point
+
+**Tool round trip**:
+One `generate_chat_completion` call: **Omnio** sends `tool_call`, Open WebUI's chat model answers, and the bridge returns the answer to Omnio as `tool_result`.
+_Avoid_: delegation, function call output
+
+**Answer cut**:
+Shortening a chat answer that is too large for Omnio's `tool_result` limit (65,536 bytes), with a note that it was cut.
+_Avoid_: truncation (that means **Played position**)
