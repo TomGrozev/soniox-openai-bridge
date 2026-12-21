@@ -30,6 +30,21 @@ defmodule SonioxOpenaiBridge.ConfigTest do
       assert {:ok, config} = Config.load(@required)
       assert config.omnio_api_key == nil
     end
+
+    test "derives speech base URLs from the region" do
+      assert {:ok, us} = Config.load(@required)
+      assert us.stt_base_url == "https://api.soniox.com"
+      assert us.tts_base_url == "wss://tts-rt.soniox.com"
+
+      for {region, stt, tts} <- [
+            {"eu", "https://api.eu.soniox.com", "wss://tts-rt.eu.soniox.com"},
+            {"jp", "https://api.jp.soniox.com", "wss://tts-rt.jp.soniox.com"}
+          ] do
+        assert {:ok, config} = Config.load(Map.put(@required, "SONIOX_REGION", region))
+        assert config.stt_base_url == stt
+        assert config.tts_base_url == tts
+      end
+    end
   end
 
   describe "invalid values" do

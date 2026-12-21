@@ -6,6 +6,8 @@ defmodule SonioxOpenaiBridge.Config do
   @type t :: %__MODULE__{
           api_key: String.t(),
           region: region(),
+          stt_base_url: String.t(),
+          tts_base_url: String.t(),
           omnio_api_key: String.t() | nil,
           omnio_voice: String.t(),
           omnio_tool_timeout_s: pos_integer(),
@@ -24,6 +26,8 @@ defmodule SonioxOpenaiBridge.Config do
   defstruct [
     :api_key,
     :region,
+    :stt_base_url,
+    :tts_base_url,
     :omnio_api_key,
     :omnio_voice,
     :omnio_tool_timeout_s,
@@ -65,10 +69,14 @@ defmodule SonioxOpenaiBridge.Config do
          {:ok, log_level} <- log_level(env),
          {:ok, metrics_port} <- port(env, "SONIOX_METRICS_PORT", 9568),
          {:ok, listen_port} <- port(env, "LISTEN_PORT", 8099) do
+      {stt_base_url, tts_base_url} = base_urls(region)
+
       {:ok,
        %__MODULE__{
          api_key: api_key,
          region: region,
+         stt_base_url: stt_base_url,
+         tts_base_url: tts_base_url,
          omnio_api_key: omnio_api_key,
          omnio_voice: omnio_voice,
          omnio_tool_timeout_s: omnio_tool_timeout_s,
@@ -95,6 +103,19 @@ defmodule SonioxOpenaiBridge.Config do
       {:ok, config} -> config
       {:error, message} -> raise message
     end
+  end
+
+  @doc """
+  Returns the effective STT and TTS base URLs as `{stt_base_url, tts_base_url}`.
+
+  An explicit app-config override wins; otherwise the region-derived URLs from
+  the config are returned.
+  """
+  @spec speech_base_urls(t()) :: {String.t(), String.t()}
+  def speech_base_urls(%__MODULE__{stt_base_url: stt, tts_base_url: tts}) do
+    stt = Application.get_env(:soniox_openai_bridge, :stt_base_url) || stt
+    tts = Application.get_env(:soniox_openai_bridge, :tts_base_url) || tts
+    {stt, tts}
   end
 
   defp required(env, key) do
@@ -136,6 +157,12 @@ defmodule SonioxOpenaiBridge.Config do
       {:ok, region} -> {:ok, region}
       :error -> {:error, "SONIOX_REGION must be us, eu or jp"}
     end
+  end
+
+  defp base_urls(:us), do: {"https://api.soniox.com", "wss://tts-rt.soniox.com"}
+
+  defp base_urls(region) when region in [:eu, :jp] do
+    {"https://api.#{region}.soniox.com", "wss://tts-rt.#{region}.soniox.com"}
   end
 
   defp log_level(env) do

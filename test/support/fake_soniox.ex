@@ -37,17 +37,32 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
 
   alias SonioxOpenaiBridge.FakeSoniox.{Endpoint, Router, Server, WebSocket}
 
-  @default_base_urls %{
-    stt_base_url: "https://api.soniox.com",
-    tts_base_url: "wss://tts-rt.soniox.com",
-    omnio_base_url: "wss://interactions-rt.soniox.com/v1/interactions-websocket"
+  @allowed_base_urls %{
+    stt_base_url: [
+      "https://api.soniox.com",
+      "https://api.eu.soniox.com",
+      "https://api.jp.soniox.com"
+    ],
+    tts_base_url: [
+      "wss://tts-rt.soniox.com",
+      "wss://tts-rt.eu.soniox.com",
+      "wss://tts-rt.jp.soniox.com"
+    ],
+    omnio_base_url: ["wss://interactions-rt.soniox.com/v1/interactions-websocket"]
   }
 
-  @type t :: %{url: String.t(), pid: pid()}
+  @type previous :: %{
+          stt_base_url: String.t(),
+          tts_base_url: String.t(),
+          omnio_base_url: String.t()
+        }
+
+  @type t :: %{url: String.t(), pid: pid(), previous: previous()}
 
   @doc """
   Starts a fake Soniox server under the test supervisor and points the app's
-  base URLs at it. Returns `%{url: http_url, pid: pid}`.
+  base URLs at it. Returns `%{url: http_url, pid: pid, previous: previous}`,
+  where `previous` holds the base URLs replaced by the fake.
   """
   @spec start(keyword()) :: t()
   def start(opts \\ []) do
@@ -63,6 +78,7 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
       })
 
     port = GenServer.call(pid, :port)
+    previous = GenServer.call(pid, :previous)
     http_url = "http://127.0.0.1:#{port}"
     omnio_path = URI.parse(Application.fetch_env!(@app, :omnio_base_url)).path
 
@@ -70,7 +86,7 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
     Application.put_env(@app, :tts_base_url, "ws://127.0.0.1:#{port}")
     Application.put_env(@app, :omnio_base_url, "ws://127.0.0.1:#{port}#{omnio_path}")
 
-    %{url: http_url, pid: pid}
+    %{url: http_url, pid: pid, previous: previous}
   end
 
   @doc """
@@ -90,17 +106,17 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
   end
 
   defp ensure_default_base_urls! do
-    case Enum.find(@default_base_urls, fn {key, default} ->
-           Application.fetch_env!(@app, key) != default
+    case Enum.find(@allowed_base_urls, fn {key, allowed} ->
+           Application.fetch_env!(@app, key) not in allowed
          end) do
       nil ->
         :ok
 
-      {key, default} ->
+      {key, allowed} ->
         raise ArgumentError,
               "FakeSoniox cannot start: #{key} is " <>
-                "#{inspect(Application.fetch_env!(@app, key))}, expected #{inspect(default)}; " <>
-                "another fake or override is active"
+                "#{inspect(Application.fetch_env!(@app, key))}, expected one of " <>
+                "#{inspect(allowed)}; another fake or override is active"
     end
   end
 
@@ -142,6 +158,11 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
     @impl true
     def handle_call(:port, _from, state) do
       {:reply, state.port, state}
+    end
+
+    @impl true
+    def handle_call(:previous, _from, state) do
+      {:reply, state.previous, state}
     end
 
     @impl true
