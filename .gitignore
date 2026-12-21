@@ -22,3 +22,7 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 soniox_openai_bridge-*.tar
 
+# Ignore Python bytecode from local generator runs.
+__pycache__/
+*.pyc
+

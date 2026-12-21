@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check SECURITY.md is in sync
+        run: python3 scripts/gen-security-md.py . --check
+      - name: Test SECURITY.md generator
+        run: python3 -m unittest scripts/test_gen_security_md.py
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "28.2"
