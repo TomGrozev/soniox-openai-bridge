@@ -5,20 +5,32 @@ defmodule SonioxOpenaiBridge.Application do
 
   use Application
 
+  alias SonioxOpenaiBridge.{Config, Metrics, Router}
+
   @impl true
   def start(_type, _args) do
-    config = Application.fetch_env!(:soniox_openai_bridge, SonioxOpenaiBridge.Config)
+    config = Application.fetch_env!(:soniox_openai_bridge, Config)
 
     children = [
       {Finch, name: SonioxOpenaiBridge.Finch},
+      Metrics,
       {Bandit,
-       plug: SonioxOpenaiBridge.Router,
+       plug: {SonioxOpenaiBridge.Telemetry.RequestPlug, Router},
        scheme: :http,
        ip: {127, 0, 0, 1},
-       port: config.listen_port}
+       port: config.listen_port},
+      {Bandit, plug: Metrics.Router, scheme: :http, ip: {0, 0, 0, 0}, port: config.metrics_port}
     ]
 
     opts = [strategy: :rest_for_one, name: SonioxOpenaiBridge.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    case Supervisor.start_link(children, opts) do
+      {:ok, pid} ->
+        Metrics.emit_beam_measurements()
+        {:ok, pid}
+
+      other ->
+        other
+    end
   end
 end

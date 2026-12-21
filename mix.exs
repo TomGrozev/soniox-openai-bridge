@@ -34,6 +34,9 @@ defmodule SonioxOpenaiBridge.MixProject do
       {:finch, "~> 0.25"},
       {:req, "~> 0.7"},
       {:websock_adapter, "~> 0.7"},
+      {:telemetry_metrics, "~> 1.1"},
+      {:telemetry_metrics_prometheus_core, "~> 1.2"},
+      {:telemetry_poller, "~> 1.1"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
