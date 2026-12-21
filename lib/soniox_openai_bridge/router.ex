@@ -3,11 +3,17 @@ defmodule SonioxOpenaiBridge.Router do
 
   use Plug.Router
 
+  alias SonioxOpenaiBridge.Realtime.Handler
+
   plug(:match)
   plug(:dispatch)
 
   get "/healthz" do
     send_resp(conn, 200, "ok")
+  end
+
+  get "/v1/realtime" do
+    Handler.upgrade(conn)
   end
 
   post "/v1/audio/transcriptions" do

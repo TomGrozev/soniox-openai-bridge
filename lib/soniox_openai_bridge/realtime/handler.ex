@@ -1,0 +1,807 @@
+defmodule SonioxOpenaiBridge.Realtime.Handler do
+  @moduledoc """
+  WebSock handler and Call process for one `/v1/realtime` call.
+
+  One process owns both the client WebSocket and the Omnio Mint.WebSocket connection
+  (ADR 0003), along with its timers and generated IDs. Protocol translation lives in
+  `SonioxOpenaiBridge.Realtime.Translate`.
+  """
+
+  @behaviour WebSock
+
+  import Plug.Conn
+
+  require Logger
+
+  alias SonioxOpenaiBridge.{Config, Telemetry}
+  alias SonioxOpenaiBridge.Realtime.Translate
+
+  @app :soniox_openai_bridge
+  @call_registry SonioxOpenaiBridge.Realtime.CallRegistry
+  @default_max_call_duration_ms 7_200_000
+  @max_queued_client_bytes 512 * 1024
+  @connect_timeout_ms 5_000
+  @websocket_close_code 1000
+
+  @type option :: {:model, String.t()} | {:call_id, String.t()}
+  @type options :: [option()]
+
+  defmodule State do
+    @moduledoc false
+
+    @type output :: %{
+            resp_id: String.t(),
+            item_id: String.t(),
+            bytes_sent: non_neg_integer(),
+            started_at_ms: integer()
+          }
+
+    @type tool_call :: %{
+            call_id: String.t(),
+            resp_id: String.t(),
+            item_id: String.t(),
+            timer: reference() | nil
+          }
+
+    @type t :: %__MODULE__{
+            call_id: String.t(),
+            model: String.t() | nil,
+            config: SonioxOpenaiBridge.Config.t(),
+            omnio: term(),
+            omnio_ref: term() | nil,
+            session_update: map() | nil,
+            session_updated?: boolean(),
+            outputs: %{optional(non_neg_integer()) => output()},
+            active_output: non_neg_integer() | nil,
+            tool_calls: %{optional(String.t()) => tool_call()},
+            next_id: pos_integer(),
+            client_queue: [{:text | :binary, binary()}],
+            queued_client_bytes: non_neg_integer(),
+            flush_timer: reference() | nil,
+            flush_token: reference() | nil,
+            started_at_ms: integer(),
+            max_call_timer: reference() | nil,
+            position_timer: reference() | nil,
+            end_reason: atom() | nil
+          }
+
+    defstruct [
+      :call_id,
+      :model,
+      :config,
+      :omnio,
+      :omnio_ref,
+      :session_update,
+      :active_output,
+      :started_at_ms,
+      :max_call_timer,
+      :position_timer,
+      :end_reason,
+      session_updated?: false,
+      outputs: %{},
+      tool_calls: %{},
+      next_id: 1,
+      client_queue: [],
+      queued_client_bytes: 0,
+      flush_timer: nil,
+      flush_token: nil
+    ]
+  end
+
+  @doc """
+  Refuses `/v1/realtime` when Omnio is not configured or the call cap is reached,
+  otherwise upgrades the connection to the call WebSock handler.
+  """
+  @spec upgrade(Plug.Conn.t()) :: Plug.Conn.t()
+  def upgrade(conn) do
+    config = Application.fetch_env!(@app, Config)
+
+    case config.omnio_api_key do
+      nil ->
+        refuse(conn, 503, "realtime is disabled: SONIOX_OMNIO_API_KEY is not set")
+
+      _key ->
+        model = query_model(conn)
+        call_id = generate_call_id()
+        register_call(call_id)
+
+        if Registry.count(@call_registry) > config.omnio_max_calls do
+          Registry.unregister(@call_registry, call_id)
+          Telemetry.call_rejected()
+          refuse(conn, 429, "too many active calls")
+        else
+          WebSockAdapter.upgrade(conn, __MODULE__, [model: model, call_id: call_id], [])
+        end
+    end
+  end
+
+  defp register_call(call_id) do
+    case Registry.register(@call_registry, call_id, nil) do
+      {:ok, _} -> :ok
+      {:error, {:already_registered, pid}} when pid == self() -> :ok
+    end
+  end
+
+  @doc """
+  Starts the call process and opens the Omnio connection for the requested model.
+  """
+  @spec init(options()) :: WebSock.handle_result()
+  @impl WebSock
+  def init(opts) do
+    config = Application.fetch_env!(@app, Config)
+    call_id = Keyword.get(opts, :call_id) || generate_call_id()
+    model = Keyword.get(opts, :model)
+
+    started_at_ms = System.monotonic_time(:millisecond)
+    timer = Process.send_after(self(), :max_call_duration, max_call_duration_ms())
+
+    state = %State{
+      call_id: call_id,
+      model: model,
+      config: config,
+      started_at_ms: started_at_ms,
+      max_call_timer: timer
+    }
+
+    Logger.info("call started",
+      call_id: call_id,
+      model: model,
+      voice: config.omnio_voice
+    )
+
+    Telemetry.call_started()
+
+    case connect_omnio(state) do
+      {:ok, state} ->
+        case push_client(state, [Translate.session_created(model: model)]) do
+          {:ok, state} -> {:ok, state}
+          stop -> stop
+        end
+
+      {:error, _reason} ->
+        fail_call(
+          state,
+          :omnio_connect_failed,
+          Translate.error_event("omnio_connect_failed", "could not connect to Omnio")
+        )
+    end
+  end
+
+  @doc """
+  Handles one frame from the Open WebUI client.
+
+  Text frames carry JSON events such as `session.update`; binary frames are not
+  part of the client protocol.
+  """
+  @spec handle_in({binary(), opcode: :text | :binary}, State.t()) :: WebSock.handle_result()
+  @impl WebSock
+  def handle_in({payload, opcode: :text}, state) do
+    case JSON.decode(payload) do
+      {:ok, %{"type" => "session.update"} = event} ->
+        handle_session_update(event, state)
+
+      {:ok, %{"type" => type}} when is_binary(type) ->
+        Logger.debug("ignoring client event", call_id: state.call_id, event: type)
+        {:ok, state}
+
+      {:ok, _other} ->
+        {:ok, state}
+
+      {:error, _reason} ->
+        push_client(
+          state,
+          [Translate.error_event("invalid_json", "client message must be JSON")]
+        )
+    end
+  end
+
+  def handle_in({_payload, opcode: :binary}, state) do
+    Logger.debug("ignoring binary client frame", call_id: state.call_id)
+    {:ok, state}
+  end
+
+  @doc """
+  Handles Omnio socket data, timers and call lifecycle messages.
+  """
+  @spec handle_info(term(), State.t()) :: WebSock.handle_result()
+  @impl WebSock
+  def handle_info(:flush_client_queue, state), do: flush_queued_frames(state)
+
+  def handle_info({:flush_client_queue, token}, %State{flush_token: token} = state) do
+    flush_queued_frames(state)
+  end
+
+  def handle_info({:flush_client_queue, _stale_token}, state), do: {:ok, state}
+
+  def handle_info(:max_call_duration, state) do
+    fail_call(
+      state,
+      :max_call_duration,
+      Translate.error_event("max_call_duration", "call exceeded the maximum duration")
+    )
+  end
+
+  def handle_info({tag, socket, data}, %State{omnio: %{socket: socket}} = state)
+      when tag in [:tcp, :ssl] do
+    message = {tag, socket, data}
+
+    case Mint.WebSocket.stream(state.omnio.conn, message) do
+      {:ok, conn, responses} ->
+        process_omnio_responses(%{state | omnio: %{state.omnio | conn: conn}}, responses)
+
+      {:error, conn, _reason, responses} ->
+        state = %{state | omnio: %{state.omnio | conn: conn}}
+
+        case process_omnio_responses(state, responses) do
+          {:stop, _reason, _code, _messages, _state} = stop ->
+            stop
+
+          _result ->
+            fail_call(
+              state,
+              :omnio_connection_error,
+              Translate.error_event("omnio_connection_error", "Omnio connection failed")
+            )
+        end
+
+      :unknown ->
+        {:ok, state}
+    end
+  end
+
+  def handle_info({tag, socket}, %State{omnio: %{socket: socket}} = state)
+      when tag in [:tcp_closed, :ssl_closed] do
+    fail_call(
+      state,
+      :omnio_closed,
+      Translate.error_event("omnio_closed", "Omnio closed the connection")
+    )
+  end
+
+  def handle_info({tag, socket, _reason}, %State{omnio: %{socket: socket}} = state)
+      when tag in [:tcp_error, :ssl_error] do
+    fail_call(
+      state,
+      :omnio_connection_error,
+      Translate.error_event("omnio_connection_error", "Omnio connection failed")
+    )
+  end
+
+  def handle_info(_message, state) do
+    {:ok, state}
+  end
+
+  defp flush_queued_frames(state) do
+    queue = state.client_queue
+
+    state = %{
+      state
+      | client_queue: [],
+        queued_client_bytes: 0,
+        flush_timer: nil,
+        flush_token: nil
+    }
+
+    case Enum.reverse(queue) do
+      [] -> {:ok, state}
+      frames -> {:push, frames, state}
+    end
+  end
+
+  @doc """
+  Closes the Omnio socket and writes the call end log line.
+  """
+  @spec terminate(WebSock.close_reason(), State.t()) :: :ok
+  @impl WebSock
+  def terminate(reason, state) do
+    _ = finalize(state, termination_reason(reason))
+    :ok
+  end
+
+  defp handle_session_update(event, %State{session_update: nil} = state) do
+    case Translate.validate_session_update(event) do
+      {:error, error} ->
+        push_client(state, [error])
+
+      :ok ->
+        build_and_send_create(event, state)
+    end
+  end
+
+  defp handle_session_update(_event, state) do
+    push_client(
+      state,
+      [
+        Translate.error_event(
+          "session_already_configured",
+          "session.update was already sent"
+        )
+      ]
+    )
+  end
+
+  defp build_and_send_create(event, state) do
+    opts = [
+      default_voice: state.config.omnio_voice,
+      max_duration_ms: max_call_duration_ms()
+    ]
+
+    case Translate.build_create(event, opts) do
+      {:error, error} ->
+        fail_call(state, :session_too_large, error)
+
+      {:ok, create} ->
+        send_create(event, create, state)
+    end
+  end
+
+  defp send_create(event, create, state) do
+    log_voice_fallback(event, create, state)
+    state = %{state | session_update: event}
+
+    case send_omnio(state, create) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not send session to Omnio")
+        )
+    end
+  end
+
+  defp log_voice_fallback(event, create, state) do
+    requested_voice = get_in(event, ["session", "audio", "output", "voice"])
+
+    if requested_voice != create["voice"] do
+      Logger.debug("voice fallback applied",
+        call_id: state.call_id,
+        requested_voice: requested_voice,
+        voice: create["voice"]
+      )
+    end
+  end
+
+  defp process_omnio_responses(state, responses) do
+    case apply_omnio_responses(responses, state, []) do
+      {:ok, state, []} -> {:ok, state}
+      {:ok, state, messages} -> {:push, messages, state}
+      {:stop, reason, code, messages, state} -> {:stop, reason, code, messages, state}
+    end
+  end
+
+  defp apply_omnio_responses([], state, messages), do: {:ok, state, messages}
+
+  defp apply_omnio_responses([{:data, ref, data} | rest], state, messages)
+       when ref == state.omnio_ref do
+    case Mint.WebSocket.decode(state.omnio.ws, data) do
+      {:ok, ws, frames} ->
+        state = %{state | omnio: %{state.omnio | ws: ws}}
+
+        case process_omnio_frames(frames, state, messages) do
+          {:ok, state, messages} -> apply_omnio_responses(rest, state, messages)
+          {:stop, reason, code, messages, state} -> {:stop, reason, code, messages, state}
+        end
+
+      {:error, _ws, _reason} ->
+        fail_call(
+          state,
+          :omnio_decode_error,
+          Translate.error_event("omnio_decode_error", "could not decode Omnio frame")
+        )
+    end
+  end
+
+  defp apply_omnio_responses([_other | rest], state, messages) do
+    apply_omnio_responses(rest, state, messages)
+  end
+
+  defp process_omnio_frames([], state, messages), do: {:ok, state, messages}
+
+  defp process_omnio_frames([frame | rest], state, messages) do
+    case handle_omnio_frame(frame, state) do
+      {:ok, state} ->
+        process_omnio_frames(rest, state, messages)
+
+      {:stop, reason, code, new_messages, state} ->
+        {:stop, reason, code, messages ++ new_messages, state}
+    end
+  end
+
+  defp handle_omnio_frame({:text, payload}, state) do
+    case JSON.decode(payload) do
+      {:ok, %{"type" => type} = message} when is_binary(type) ->
+        handle_omnio_message(type, message, state)
+
+      {:ok, _other} ->
+        {:ok, state}
+
+      {:error, _reason} ->
+        fail_call(
+          state,
+          :omnio_invalid_json,
+          Translate.error_event("omnio_invalid_json", "Omnio sent invalid JSON")
+        )
+    end
+  end
+
+  defp handle_omnio_frame({:ping, data}, state) do
+    case send_omnio_frame(state, {:pong, data}) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not answer Omnio ping")
+        )
+    end
+  end
+
+  defp handle_omnio_frame({:pong, _data}, state), do: {:ok, state}
+
+  defp handle_omnio_frame({:binary, _data}, state) do
+    Logger.debug("ignoring Omnio binary frame", call_id: state.call_id)
+    {:ok, state}
+  end
+
+  defp handle_omnio_frame({:close, _code, _reason}, state) do
+    fail_call(
+      state,
+      :omnio_closed,
+      Translate.error_event("omnio_closed", "Omnio closed the connection")
+    )
+  end
+
+  defp handle_omnio_frame({:error, _reason}, state) do
+    fail_call(
+      state,
+      :omnio_decode_error,
+      Translate.error_event("omnio_decode_error", "could not decode Omnio frame")
+    )
+  end
+
+  defp handle_omnio_message("interaction_ready", _message, %State{session_update: nil} = state) do
+    {:ok, state}
+  end
+
+  defp handle_omnio_message(
+         "interaction_ready",
+         _message,
+         %State{session_updated?: true} = state
+       ) do
+    {:ok, state}
+  end
+
+  defp handle_omnio_message(
+         "interaction_ready",
+         _message,
+         %State{session_update: event} = state
+       ) do
+    session = Map.get(event, "session", %{})
+    state = %{state | session_updated?: true}
+    push_client(state, [Translate.session_updated(session)])
+  end
+
+  defp handle_omnio_message("error", _message, state) do
+    fail_call(
+      state,
+      :omnio_error,
+      Translate.error_event("omnio_error", "Omnio reported an error")
+    )
+  end
+
+  defp handle_omnio_message("interaction_ended", _message, state) do
+    fail_call(
+      state,
+      :interaction_ended,
+      Translate.error_event("interaction_ended", "Omnio ended the interaction unexpectedly")
+    )
+  end
+
+  defp handle_omnio_message(type, _message, state) do
+    Logger.debug("ignoring Omnio message", call_id: state.call_id, event: type)
+    {:ok, state}
+  end
+
+  defp push_client(state, events) do
+    frames = Enum.map(events, fn event -> {:text, JSON.encode!(event)} end)
+    bytes = Enum.sum(for {:text, payload} <- frames, do: byte_size(payload))
+    queued = state.queued_client_bytes + bytes
+
+    if queued > @max_queued_client_bytes do
+      fail_call(
+        state,
+        :client_backlog,
+        Translate.error_event("client_backlog_exceeded", "outbound client queue exceeds 512 KiB")
+      )
+    else
+      state = %{
+        state
+        | client_queue: Enum.reverse(frames) ++ state.client_queue,
+          queued_client_bytes: queued
+      }
+
+      if state.flush_timer do
+        _ = Process.cancel_timer(state.flush_timer)
+      end
+
+      token = make_ref()
+      timer = Process.send_after(self(), {:flush_client_queue, token}, 2)
+      {:ok, %{state | flush_timer: timer, flush_token: token}}
+    end
+  end
+
+  defp fail_call(state, reason, error) do
+    if omnio_failure?(reason) do
+      Telemetry.upstream_error("omnio", Atom.to_string(reason))
+    end
+
+    if state.flush_timer, do: _ = Process.cancel_timer(state.flush_timer)
+
+    state = %{
+      state
+      | client_queue: [],
+        queued_client_bytes: 0,
+        flush_timer: nil,
+        flush_token: nil
+    }
+
+    state = finalize(state, reason)
+
+    {:stop, :normal, @websocket_close_code, [{:text, JSON.encode!(error)}], state}
+  end
+
+  defp omnio_failure?(reason) do
+    reason in [
+      :omnio_connect_failed,
+      :omnio_send_failed,
+      :omnio_connection_error,
+      :omnio_closed,
+      :omnio_decode_error,
+      :omnio_invalid_json,
+      :omnio_error,
+      :interaction_ended
+    ]
+  end
+
+  defp finalize(%State{end_reason: nil} = state, reason) do
+    duration_ms = System.monotonic_time(:millisecond) - state.started_at_ms
+    duration_native = System.convert_time_unit(duration_ms, :millisecond, :native)
+    reason_string = Atom.to_string(reason)
+
+    cancel_timer(state.max_call_timer)
+    cancel_timer(state.position_timer)
+
+    Enum.each(state.tool_calls, fn {_call_id, tool_call} ->
+      cancel_timer(tool_call.timer)
+    end)
+
+    close_omnio(state)
+
+    Logger.info("call ended",
+      call_id: state.call_id,
+      duration_ms: duration_ms,
+      reason: reason_string
+    )
+
+    Telemetry.call_ended(reason_string, duration_native)
+
+    %{
+      state
+      | end_reason: reason,
+        max_call_timer: nil,
+        position_timer: nil,
+        client_queue: [],
+        queued_client_bytes: 0,
+        flush_timer: nil,
+        flush_token: nil
+    }
+  end
+
+  defp finalize(state, _reason), do: state
+
+  defp close_omnio(%State{omnio: %{conn: conn, ws: ws}} = state) do
+    ref = state.omnio_ref
+
+    case Mint.WebSocket.encode(ws, :close) do
+      {:ok, _ws, data} ->
+        case Mint.WebSocket.stream_request_body(conn, ref, data) do
+          {:ok, conn} -> _ = Mint.HTTP.close(conn)
+          {:error, conn, _reason} -> _ = Mint.HTTP.close(conn)
+        end
+
+      {:error, _ws, _reason} ->
+        _ = Mint.HTTP.close(conn)
+    end
+
+    :ok
+  end
+
+  defp close_omnio(_state), do: :ok
+
+  defp send_omnio(state, message) do
+    send_omnio_frame(state, {:text, JSON.encode!(message)})
+  end
+
+  defp send_omnio_frame(%State{omnio: %{conn: conn, ws: ws} = omnio} = state, frame) do
+    ref = state.omnio_ref
+
+    case Mint.WebSocket.encode(ws, frame) do
+      {:ok, ws, data} ->
+        case Mint.WebSocket.stream_request_body(conn, ref, data) do
+          {:ok, conn} ->
+            {:ok, %{state | omnio: %{omnio | conn: conn, ws: ws}}}
+
+          {:error, conn, reason} ->
+            {:error, reason, %{state | omnio: %{omnio | conn: conn, ws: ws}}}
+        end
+
+      {:error, ws, reason} ->
+        {:error, reason, %{state | omnio: %{omnio | ws: ws}}}
+    end
+  end
+
+  defp send_omnio_frame(state, _frame), do: {:error, :not_connected, state}
+
+  defp connect_omnio(state) do
+    uri = URI.parse(Application.fetch_env!(@app, :omnio_base_url))
+    {connect_scheme, ws_scheme} = schemes(uri.scheme)
+    port = uri.port || default_port(connect_scheme)
+    path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
+    headers = [{"authorization", "Bearer " <> state.config.omnio_api_key}]
+    deadline = System.monotonic_time(:millisecond) + @connect_timeout_ms
+
+    case Mint.HTTP.connect(connect_scheme, uri.host, port,
+           protocols: [:http1],
+           mode: :passive,
+           transport_opts: [timeout: @connect_timeout_ms]
+         ) do
+      {:ok, conn} ->
+        upgrade_omnio(conn, ws_scheme, path, headers, deadline, state)
+
+      {:error, _reason} ->
+        {:error, :connect_failed}
+    end
+  end
+
+  defp upgrade_omnio(conn, ws_scheme, path, headers, deadline, state) do
+    case Mint.WebSocket.upgrade(ws_scheme, conn, path, headers) do
+      {:ok, conn, ref} ->
+        case await_upgrade(conn, ref, nil, nil, deadline) do
+          {:ok, conn, 101, response_headers} ->
+            activate_omnio(conn, ref, response_headers, connect_scheme(ws_scheme), state)
+
+          {:ok, conn, _status, _headers} ->
+            _ = Mint.HTTP.close(conn)
+            {:error, :upgrade_failed}
+
+          {:error, _reason} ->
+            {:error, :upgrade_failed}
+        end
+
+      {:error, conn, _reason} ->
+        _ = Mint.HTTP.close(conn)
+        {:error, :upgrade_failed}
+    end
+  end
+
+  defp await_upgrade(conn, ref, status, headers, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0,
+      do: upgrade_timeout(conn),
+      else: recv_upgrade(conn, ref, status, headers, deadline, remaining)
+  end
+
+  defp upgrade_timeout(conn) do
+    _ = Mint.HTTP.close(conn)
+    {:error, :timeout}
+  end
+
+  defp recv_upgrade(conn, ref, status, headers, deadline, remaining) do
+    case Mint.HTTP.recv(conn, 0, remaining) do
+      {:ok, conn, responses} ->
+        {status, headers, done?} = collect_upgrade(responses, ref, status, headers)
+        finish_upgrade(conn, ref, status, headers, deadline, done?)
+
+      {:error, conn, _reason, _responses} ->
+        _ = Mint.HTTP.close(conn)
+        {:error, :closed}
+    end
+  end
+
+  defp finish_upgrade(conn, ref, status, headers, deadline, false) do
+    await_upgrade(conn, ref, status, headers, deadline)
+  end
+
+  defp finish_upgrade(conn, _ref, status, headers, _deadline, true) do
+    {:ok, conn, status, headers || []}
+  end
+
+  defp collect_upgrade(responses, ref, status, headers) do
+    Enum.reduce(responses, {status, headers, false}, fn
+      {:status, ^ref, value}, {_status, headers, _done?} ->
+        {value, headers, false}
+
+      {:headers, ^ref, value}, {status, _headers, _done?} ->
+        {status, value, false}
+
+      {:done, ^ref}, {status, headers, _done?} ->
+        {status, headers, true}
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp activate_omnio(conn, ref, response_headers, transport, state) do
+    case Mint.HTTP.set_mode(conn, :active) do
+      {:ok, conn} ->
+        case Mint.WebSocket.new(conn, ref, 101, response_headers, mode: :active) do
+          {:ok, conn, ws} ->
+            socket = Mint.HTTP.get_socket(conn)
+
+            {:ok,
+             %{
+               state
+               | omnio: %{conn: conn, ws: ws, socket: socket, transport: transport},
+                 omnio_ref: ref
+             }}
+
+          {:error, conn, _reason} ->
+            _ = Mint.HTTP.close(conn)
+            {:error, :upgrade_failed}
+        end
+
+      {:error, _reason} ->
+        _ = Mint.HTTP.close(conn)
+        {:error, :upgrade_failed}
+    end
+  end
+
+  defp schemes("wss"), do: {:https, :wss}
+  defp schemes("ws"), do: {:http, :ws}
+
+  defp default_port(:https), do: 443
+  defp default_port(:http), do: 80
+
+  defp connect_scheme(:wss), do: :ssl
+  defp connect_scheme(:ws), do: :tcp
+
+  defp query_model(conn) do
+    conn = fetch_query_params(conn)
+
+    case conn.query_params["model"] do
+      value when is_binary(value) and value != "" -> value
+      _other -> nil
+    end
+  end
+
+  defp refuse(conn, status, message) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, JSON.encode!(%{error: %{message: message, type: "bridge_error"}}))
+  end
+
+  defp generate_call_id do
+    "call_" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+  end
+
+  defp max_call_duration_ms do
+    Application.get_env(@app, :max_call_duration_ms, @default_max_call_duration_ms)
+  end
+
+  defp cancel_timer(nil), do: :ok
+  defp cancel_timer(timer), do: Process.cancel_timer(timer)
+
+  defp termination_reason(:normal), do: :client_closed
+  defp termination_reason(:remote), do: :client_closed
+  defp termination_reason(:shutdown), do: :shutdown
+  defp termination_reason(:timeout), do: :client_timeout
+  defp termination_reason({:error, _reason}), do: :client_error
+  defp termination_reason(_reason), do: :client_closed
+end

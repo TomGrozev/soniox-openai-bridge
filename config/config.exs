@@ -11,4 +11,17 @@ config :soniox_openai_bridge,
 config :logger, :default_handler, formatter: {SonioxOpenaiBridge.LogFormatter, %{}}
 
 config :logger, :default_formatter,
-  metadata: [:delay_ms, :voice, :format, :characters, :bytes, :duration_ms, :status]
+  metadata: [
+    :delay_ms,
+    :voice,
+    :format,
+    :characters,
+    :bytes,
+    :duration_ms,
+    :status,
+    :call_id,
+    :model,
+    :event,
+    :reason,
+    :requested_voice
+  ]
