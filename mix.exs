@@ -41,6 +41,8 @@ defmodule SonioxOpenaiBridge.MixProject do
 
   defp aliases do
     [
+      "test.setup": &setup_test_env/1,
+      test: ["test.setup", "test"],
       precommit: [
         "compile --warnings-as-errors",
         "deps.unlock --unused",
@@ -50,5 +52,13 @@ defmodule SonioxOpenaiBridge.MixProject do
         "test"
       ]
     ]
+  end
+
+  # config/runtime.exs runs on app boot; SONIOX_API_KEY is the one required
+  # variable with no default, so `mix test` supplies it when absent.
+  defp setup_test_env(_args) do
+    if System.get_env("SONIOX_API_KEY") == nil do
+      System.put_env("SONIOX_API_KEY", "test")
+    end
   end
 end
