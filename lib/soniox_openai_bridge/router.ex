@@ -10,6 +10,10 @@ defmodule SonioxOpenaiBridge.Router do
     send_resp(conn, 200, "ok")
   end
 
+  post "/v1/audio/transcriptions" do
+    SonioxOpenaiBridge.Transcription.handle(conn)
+  end
+
   get "/v1/audio/models" do
     respond_catalog(conn, :models)
   end
