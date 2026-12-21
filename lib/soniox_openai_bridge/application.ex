@@ -7,14 +7,18 @@ defmodule SonioxOpenaiBridge.Application do
 
   @impl true
   def start(_type, _args) do
+    config = Application.fetch_env!(:soniox_openai_bridge, SonioxOpenaiBridge.Config)
+
     children = [
-      # Starts a worker by calling: SonioxOpenaiBridge.Worker.start_link(arg)
-      # {SonioxOpenaiBridge.Worker, arg}
+      {Finch, name: SonioxOpenaiBridge.Finch},
+      {Bandit,
+       plug: SonioxOpenaiBridge.Router,
+       scheme: :http,
+       ip: {127, 0, 0, 1},
+       port: config.listen_port}
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
-    opts = [strategy: :one_for_one, name: SonioxOpenaiBridge.Supervisor]
+    opts = [strategy: :rest_for_one, name: SonioxOpenaiBridge.Supervisor]
     Supervisor.start_link(children, opts)
   end
 end

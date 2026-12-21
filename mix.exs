@@ -10,6 +10,7 @@ defmodule SonioxOpenaiBridge.MixProject do
       app: :soniox_openai_bridge,
       version: "0.1.0",
       elixir: "~> 1.19",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases()
@@ -23,8 +24,16 @@ defmodule SonioxOpenaiBridge.MixProject do
     ]
   end
 
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
+
   defp deps do
     [
+      {:bandit, "~> 1.16"},
+      {:plug, "~> 1.19"},
+      {:finch, "~> 0.25"},
+      {:req, "~> 0.7"},
+      {:websock_adapter, "~> 0.7"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
