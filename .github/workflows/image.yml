@@ -1,0 +1,185 @@
+name: Image
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*.*.*"]
+    paths:
+      - "Dockerfile"
+      - "entrypoint.sh"
+      - "docker-bake.hcl"
+      - ".dockerignore"
+      - ".hadolint.yaml"
+      - ".github/workflows/image.yml"
+      - "mix.exs"
+      - "mix.lock"
+      - "config/**"
+      - "lib/**"
+      - "priv/**"
+      - ".tool-versions"
+      - ".grype.yaml"
+      - "scripts/image-version.sh"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "entrypoint.sh"
+      - "docker-bake.hcl"
+      - ".dockerignore"
+      - ".hadolint.yaml"
+      - ".github/workflows/image.yml"
+      - "mix.exs"
+      - "mix.lock"
+      - "config/**"
+      - "lib/**"
+      - "priv/**"
+      - ".tool-versions"
+      - ".grype.yaml"
+      - "scripts/image-version.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve and validate version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            version=$(scripts/image-version.sh "${GITHUB_REF#refs/tags/}")
+          else
+            version=$(scripts/image-version.sh)
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${version}"
+
+  build-scan:
+    name: Build and scan
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+
+      # Build amd64 locally (never pushed) so the image exists for the smoke
+      # test and Grype gate. Publishing happens only in the `publish` job.
+      - name: Build image (local, for scan)
+        uses: docker/bake-action@v7
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        with:
+          files: docker-bake.hcl
+          targets: image-local
+          load: true
+          set: |
+            *.platform=linux/amd64
+
+      - name: Smoke-test image with read-only root filesystem
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="soniox-openai-bridge:${VERSION}"
+          container=$(docker run --read-only --tmpfs /tmp \
+            -e SONIOX_API_KEY=test -d "$image")
+          cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 30); do
+            if body=$(docker exec "$container" wget -qO- http://127.0.0.1:8099/healthz 2>/dev/null) \
+              && [ "$body" = "ok" ]; then
+              echo "healthz returned ok"
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || echo false)" != "true" ]; then
+              echo "container exited before becoming healthy" >&2
+              docker logs "$container" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          echo "health check did not return ok within 30s" >&2
+          docker logs "$container" >&2 || true
+          exit 1
+
+      - name: Grype scan
+        id: grype
+        uses: anchore/scan-action@v7
+        with:
+          grype-version: "v0.114.0"
+          config: .grype.yaml
+          image: soniox-openai-bridge:${{ needs.version.outputs.version }}
+          severity-cutoff: high
+          fail-build: true
+          output-format: table
+          output-file: grype.txt
+
+      - name: Show Grype results in job log
+        if: always()
+        run: cat grype.txt
+
+      - name: Upload Grype report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: grype-report
+          path: grype.txt
+          if-no-files-found: warn
+
+  publish:
+    name: Publish image
+    needs: [version, build-scan]
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/tomgrozev/soniox-openai-bridge
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ needs.version.outputs.version }}
+
+      - name: Build and push (multi-arch, via bake)
+        uses: docker/bake-action@v7
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        with:
+          files: |
+            docker-bake.hcl
+            cwd://${{ steps.meta.outputs.bake-file }}
+          targets: image-all
+          push: true
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max

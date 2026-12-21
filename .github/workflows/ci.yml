@@ -16,7 +16,7 @@ jobs:
         run: python3 -m unittest scripts/test_gen_security_md.py
       - uses: erlef/setup-beam@v1
         with:
-          otp-version: "28.2"
-          elixir-version: "1.19.4-otp-28"
+          version-file: .tool-versions
+          version-type: strict
       - run: mix deps.get
       - run: mix precommit
