@@ -18,6 +18,10 @@ defmodule SonioxOpenaiBridge.Router do
     respond_catalog(conn, :voices)
   end
 
+  post "/v1/audio/speech" do
+    SonioxOpenaiBridge.Speech.handle(conn)
+  end
+
   defp respond_catalog(conn, key) do
     case SonioxOpenaiBridge.Catalog.fetch() do
       {:ok, catalog} ->

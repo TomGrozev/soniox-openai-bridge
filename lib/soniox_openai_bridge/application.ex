@@ -14,6 +14,8 @@ defmodule SonioxOpenaiBridge.Application do
     children = [
       {Finch, name: SonioxOpenaiBridge.Finch},
       Metrics,
+      {SonioxOpenaiBridge.Speech.Pool, name: SonioxOpenaiBridge.Speech.Pool},
+      {Task.Supervisor, name: SonioxOpenaiBridge.TaskSupervisor},
       {Bandit,
        plug: {SonioxOpenaiBridge.Telemetry.RequestPlug, Router},
        scheme: :http,
