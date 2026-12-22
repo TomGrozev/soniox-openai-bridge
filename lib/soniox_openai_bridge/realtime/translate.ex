@@ -103,10 +103,24 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
 
   @doc """
   Maps `conversation.item.truncate` to Omnio's final `position` message.
+
+  `audio_end_ms` becomes the final **Played position** in seconds.
   """
-  @spec truncate(event()) :: {:ok, map()} | {:error, error_event()}
-  def truncate(_event) do
-    raise "not implemented"
+  @spec truncate(event(), non_neg_integer()) :: {:ok, map()} | {:error, error_event()}
+  def truncate(event, output_index) do
+    case map_get(event, "audio_end_ms") do
+      ms when is_number(ms) and ms >= 0 ->
+        {:ok, played_position(output_index, ms / 1000, true)}
+
+      nil ->
+        truncate_error("audio_end_ms is required")
+
+      ms when is_number(ms) ->
+        truncate_error("audio_end_ms must be non-negative")
+
+      _other ->
+        truncate_error("audio_end_ms must be a number")
+    end
   end
 
   @doc """
@@ -114,7 +128,7 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   """
   @spec cancel_response() :: map()
   def cancel_response do
-    raise "not implemented"
+    %{"type" => "stop_agent_output"}
   end
 
   @doc """
@@ -269,16 +283,28 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   Maps Omnio's `agent_output_cancel` message to `response.done` with status `cancelled`.
   """
   @spec output_cancelled(event(), String.t(), String.t()) :: [event()]
-  def output_cancelled(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_cancelled(_message, resp_id, _item_id) do
+    [
+      %{
+        "type" => "response.done",
+        "response" => %{"id" => resp_id, "status" => "cancelled", "output" => []}
+      }
+    ]
   end
 
   @doc """
   Maps Omnio's `agent_output_heard` message to the truncated item event.
   """
   @spec output_heard(event(), String.t(), String.t()) :: [event()]
-  def output_heard(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_heard(message, _resp_id, item_id) do
+    [
+      %{
+        "type" => "conversation.item.truncated",
+        "item_id" => item_id,
+        "content_index" => 0,
+        "audio_end_ms" => heard_audio_end_ms(message)
+      }
+    ]
   end
 
   @doc """
@@ -301,8 +327,13 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   Builds Omnio's `position` message for a **Played position** report.
   """
   @spec played_position(non_neg_integer(), number(), boolean()) :: map()
-  def played_position(_output_index, _played_s, _done) do
-    raise "not implemented"
+  def played_position(output_index, played_s, done) do
+    %{
+      "type" => "position",
+      "output_index" => output_index,
+      "played_s" => played_s,
+      "done" => done
+    }
   end
 
   @doc """
@@ -382,6 +413,17 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
       },
       fields
     )
+  end
+
+  defp heard_audio_end_ms(message) do
+    case map_get(message, "audio_end_ms") do
+      ms when is_number(ms) and ms >= 0 -> ms
+      _other -> 0
+    end
+  end
+
+  defp truncate_error(message) do
+    {:error, error_event("invalid_truncate", message)}
   end
 
   defp speech_started(item_id) do

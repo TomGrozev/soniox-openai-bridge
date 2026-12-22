@@ -22,6 +22,9 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   @max_queued_client_bytes 512 * 1024
   @connect_timeout_ms 5_000
   @websocket_close_code 1000
+  @position_interval_ms 250
+  @playback_bytes_per_second 48_000
+  @playback_bytes_per_millisecond 48
 
   @type option :: {:model, String.t()} | {:call_id, String.t()}
   @type options :: [option()]
@@ -37,11 +40,16 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   defmodule State do
     @moduledoc false
 
+    @type output_status :: :generating | :ended | :closed
+
     @type output :: %{
             resp_id: String.t(),
             item_id: String.t(),
             bytes_sent: non_neg_integer(),
-            started_at_ms: integer()
+            started_at_ms: integer(),
+            status: output_status(),
+            final_position_sent?: boolean(),
+            final_position_ms: number() | nil
           }
 
     @type tool_call :: %{
@@ -72,6 +80,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
             started_at_ms: integer(),
             max_call_timer: reference() | nil,
             position_timer: reference() | nil,
+            position_token: reference() | nil,
             end_reason: atom() | nil
           }
 
@@ -88,6 +97,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
       :started_at_ms,
       :max_call_timer,
       :position_timer,
+      :position_token,
       :end_reason,
       session_updated?: false,
       outputs: %{},
@@ -195,6 +205,12 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
       {:ok, %{"type" => "input_audio_buffer.append"} = event} ->
         handle_client_append(event, state)
 
+      {:ok, %{"type" => "conversation.item.truncate"} = event} ->
+        handle_client_truncate(event, state)
+
+      {:ok, %{"type" => "response.cancel"}} ->
+        handle_client_cancel(state)
+
       {:ok, %{"type" => type}} when is_binary(type) ->
         Logger.debug("ignoring client event", call_id: state.call_id, event: type)
         {:ok, state}
@@ -227,6 +243,15 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   end
 
   def handle_info({:flush_client_queue, _stale_token}, state), do: {:ok, state}
+
+  def handle_info(
+        {:position_tick, token, output_index},
+        %State{position_token: token, active_output: output_index} = state
+      ) do
+    send_position_tick(state, output_index, token)
+  end
+
+  def handle_info({:position_tick, _stale_token, _output_index}, state), do: {:ok, state}
 
   def handle_info(:max_call_duration, state) do
     fail_call(
@@ -311,6 +336,72 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   def terminate(reason, state) do
     _ = finalize(state, termination_reason(reason))
     :ok
+  end
+
+  defp handle_client_truncate(event, state) do
+    case find_output_by_item_id(state, Map.get(event, "item_id")) do
+      :error ->
+        Logger.debug("ignoring truncate for unknown item", call_id: state.call_id)
+        {:ok, state}
+
+      {:ok, _output_index, %{final_position_sent?: true}} ->
+        Logger.debug("ignoring truncate after final position", call_id: state.call_id)
+        {:ok, state}
+
+      {:ok, output_index, _output} ->
+        case Translate.truncate(event, output_index) do
+          {:ok, position} ->
+            send_truncate_position(state, output_index, event["audio_end_ms"], position)
+
+          {:error, _error} ->
+            Logger.debug("ignoring truncate with invalid arguments", call_id: state.call_id)
+            {:ok, state}
+        end
+    end
+  end
+
+  defp send_truncate_position(state, output_index, audio_end_ms, position) do
+    case send_position(state, position) do
+      {:ok, state} ->
+        state =
+          update_output(state, output_index, fn output ->
+            %{output | final_position_sent?: true, final_position_ms: audio_end_ms}
+          end)
+
+        state = stop_output_position_timer(state, output_index)
+        {:ok, close_truncated_output(state, output_index)}
+
+      stop ->
+        stop
+    end
+  end
+
+  defp close_truncated_output(state, output_index) do
+    case Map.fetch!(state.outputs, output_index) do
+      %{status: :ended} ->
+        state
+        |> clear_active_output_state(output_index)
+        |> update_output(output_index, &%{&1 | status: :closed})
+
+      %{status: :generating} ->
+        state
+    end
+  end
+
+  defp handle_client_cancel(%State{active_output: nil} = state), do: {:ok, state}
+
+  defp handle_client_cancel(state) do
+    case send_omnio(state, Translate.cancel_response()) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not cancel Omnio output")
+        )
+    end
   end
 
   defp handle_client_append(event, state) do
@@ -601,7 +692,10 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
           resp_id: resp_id,
           item_id: item_id,
           bytes_sent: 0,
-          started_at_ms: System.monotonic_time(:millisecond)
+          started_at_ms: System.monotonic_time(:millisecond),
+          status: :generating,
+          final_position_sent?: false,
+          final_position_ms: nil
         }
 
         state = %{
@@ -610,6 +704,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
             active_output: output_index
         }
 
+        state = start_position_timer(state, output_index)
         push_events(state, Translate.output_started(message, resp_id, item_id))
 
       _other ->
@@ -647,24 +742,224 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   defp handle_omnio_message("agent_output_end", message, state) do
     output_index = message["output_index"]
 
-    case Map.pop(state.outputs, output_index) do
-      {nil, _remaining} ->
+    case Map.fetch(state.outputs, output_index) do
+      {:ok, %{status: :generating} = output} ->
+        events = Translate.output_ended(message, output.resp_id, output.item_id)
+        state = update_output(state, output_index, &%{&1 | status: :ended})
+        handle_output_end(output_index, output, state, events)
+
+      _other ->
         ignore_unknown_output("agent_output_end", message, state)
+    end
+  end
 
-      {output, remaining} ->
-        state = %{
-          state
-          | outputs: remaining,
-            active_output: clear_active_output(state.active_output, output_index)
-        }
+  defp handle_omnio_message("agent_output_cancel", message, state) do
+    output_index = message["output_index"]
 
-        push_events(state, Translate.output_ended(message, output.resp_id, output.item_id))
+    case Map.fetch(state.outputs, output_index) do
+      {:ok, %{status: :generating} = output} ->
+        case send_final_position(state, output_index, output) do
+          {:ok, state} ->
+            state = close_output(state, output_index)
+
+            push_events(
+              state,
+              Translate.output_cancelled(message, output.resp_id, output.item_id)
+            )
+
+          stop ->
+            stop
+        end
+
+      {:ok, %{status: :ended} = output} ->
+        case send_final_position(state, output_index, output) do
+          {:ok, state} -> {:ok, close_output(state, output_index)}
+          stop -> stop
+        end
+
+      _other ->
+        ignore_unknown_output("agent_output_cancel", message, state)
+    end
+  end
+
+  defp handle_omnio_message("agent_output_heard", message, state) do
+    case Map.fetch(state.outputs, message["output_index"]) do
+      {:ok, output} ->
+        message = Map.put(message, "audio_end_ms", output.final_position_ms)
+        push_events(state, Translate.output_heard(message, output.resp_id, output.item_id))
+
+      :error ->
+        ignore_unknown_output("agent_output_heard", message, state)
     end
   end
 
   defp handle_omnio_message(type, _message, state) do
     Logger.debug("ignoring Omnio message", call_id: state.call_id, event: type)
     {:ok, state}
+  end
+
+  defp handle_output_end(output_index, %{final_position_sent?: true}, state, events) do
+    state = close_output(state, output_index)
+    push_events(state, events)
+  end
+
+  defp handle_output_end(output_index, output, state, events) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    if playback_finished?(output, now_ms) do
+      case send_final_position(state, output_index, output) do
+        {:ok, state} ->
+          state = close_output(state, output_index)
+          push_events(state, events)
+
+        stop ->
+          stop
+      end
+    else
+      push_events(state, events)
+    end
+  end
+
+  defp close_output(state, output_index) do
+    state = stop_output_position_timer(state, output_index)
+    state = update_output(state, output_index, &%{&1 | status: :closed})
+    clear_active_output_state(state, output_index)
+  end
+
+  defp clear_active_output_state(state, output_index) do
+    case state.active_output do
+      ^output_index -> %{state | active_output: nil}
+      _other -> state
+    end
+  end
+
+  defp update_output(state, output_index, fun) do
+    %{state | outputs: Map.update!(state.outputs, output_index, fun)}
+  end
+
+  defp send_final_position(state, _output_index, %{final_position_sent?: true}) do
+    {:ok, state}
+  end
+
+  defp send_final_position(state, output_index, output) do
+    played_s = played_seconds(output, System.monotonic_time(:millisecond))
+    position = Translate.played_position(output_index, played_s, true)
+
+    case send_position(state, position) do
+      {:ok, state} ->
+        {:ok,
+         update_output(state, output_index, fn current ->
+           %{
+             current
+             | final_position_sent?: true,
+               final_position_ms: round(played_s * 1000)
+           }
+         end)}
+
+      stop ->
+        stop
+    end
+  end
+
+  defp send_position(state, position) do
+    case send_omnio(state, position) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not send position to Omnio")
+        )
+    end
+  end
+
+  defp send_position_tick(state, output_index, token) do
+    case Map.fetch(state.outputs, output_index) do
+      {:ok, %{status: :generating} = output} ->
+        send_cadence_position(state, output_index, output, token)
+
+      {:ok, %{status: :ended} = output} ->
+        send_ended_output_tick(state, output_index, output, token)
+
+      _other ->
+        {:ok, stop_position_timer(state)}
+    end
+  end
+
+  defp send_ended_output_tick(state, output_index, output, token) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    if playback_finished?(output, now_ms) do
+      finalize_ended_output(state, output_index, output)
+    else
+      send_cadence_position(state, output_index, output, token)
+    end
+  end
+
+  defp finalize_ended_output(state, output_index, output) do
+    case send_final_position(state, output_index, output) do
+      {:ok, state} -> {:ok, close_output(state, output_index)}
+      stop -> stop
+    end
+  end
+
+  defp send_cadence_position(state, output_index, output, token) do
+    played_s = played_seconds(output, System.monotonic_time(:millisecond))
+    position = Translate.played_position(output_index, played_s, false)
+
+    case send_position(state, position) do
+      {:ok, state} -> {:ok, schedule_position_tick(state, output_index, token)}
+      stop -> stop
+    end
+  end
+
+  defp playback_finished?(output, now_ms) do
+    elapsed_ms = max(now_ms - output.started_at_ms, 0)
+    elapsed_ms * @playback_bytes_per_millisecond >= output.bytes_sent
+  end
+
+  defp played_seconds(output, now_ms) do
+    bytes_s = output.bytes_sent / @playback_bytes_per_second
+    elapsed_s = max(now_ms - output.started_at_ms, 0) / 1000
+    Float.round(min(bytes_s, elapsed_s), 3)
+  end
+
+  defp start_position_timer(state, output_index) do
+    state = stop_position_timer(state)
+    token = make_ref()
+    schedule_position_tick(state, output_index, token)
+  end
+
+  defp schedule_position_tick(state, output_index, token) do
+    timer =
+      Process.send_after(
+        self(),
+        {:position_tick, token, output_index},
+        position_interval_ms()
+      )
+
+    %{state | position_timer: timer, position_token: token}
+  end
+
+  defp stop_position_timer(state) do
+    cancel_timer(state.position_timer)
+    %{state | position_timer: nil, position_token: nil}
+  end
+
+  defp stop_output_position_timer(state, output_index) do
+    case state.active_output do
+      ^output_index -> stop_position_timer(state)
+      _other -> state
+    end
+  end
+
+  defp find_output_by_item_id(state, item_id) do
+    case Enum.find(state.outputs, fn {_index, output} -> output.item_id == item_id end) do
+      {output_index, output} -> {:ok, output_index, output}
+      nil -> :error
+    end
   end
 
   defp handle_user_hearing(message, text, state) do
@@ -679,9 +974,6 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     utterance = %{utterance | started?: text != ""}
     push_events(%{state | user_utterance: utterance}, events)
   end
-
-  defp clear_active_output(output_index, output_index), do: nil
-  defp clear_active_output(active_output, _output_index), do: active_output
 
   defp hearing_text(message) do
     text_or_empty(message, "final") <> text_or_empty(message, "nonfinal")
@@ -717,8 +1009,8 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
 
   defp with_output(state, message, fun) do
     case Map.fetch(state.outputs, message["output_index"]) do
-      {:ok, output} -> fun.(output)
-      :error -> ignore_unknown_output(message["type"], message, state)
+      {:ok, %{status: :generating} = output} -> fun.(output)
+      _other -> ignore_unknown_output(message["type"], message, state)
     end
   end
 
@@ -833,6 +1125,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
       | end_reason: reason,
         max_call_timer: nil,
         position_timer: nil,
+        position_token: nil,
         client_queue: [],
         queued_client_bytes: 0,
         flush_timer: nil,
@@ -1031,6 +1324,10 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
 
   defp max_call_duration_ms do
     Application.get_env(@app, :max_call_duration_ms, @default_max_call_duration_ms)
+  end
+
+  defp position_interval_ms do
+    Application.get_env(@app, :position_interval_ms, @position_interval_ms)
   end
 
   defp cancel_timer(nil), do: :ok

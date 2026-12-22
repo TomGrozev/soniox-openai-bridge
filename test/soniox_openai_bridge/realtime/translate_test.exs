@@ -240,6 +240,151 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
     end
   end
 
+  describe "output_heard/3" do
+    test "emits conversation.item.truncated for the output item" do
+      message = %{
+        "type" => "agent_output_heard",
+        "output_index" => 2,
+        "text" => "Hello"
+      }
+
+      assert Translate.output_heard(message, "resp_1", "item_2") == [
+               %{
+                 "type" => "conversation.item.truncated",
+                 "item_id" => "item_2",
+                 "content_index" => 0,
+                 "audio_end_ms" => 0
+               }
+             ]
+    end
+
+    test "uses the provided audio_end_ms" do
+      message = %{
+        "type" => "agent_output_heard",
+        "output_index" => 2,
+        "text" => "Hello",
+        "audio_end_ms" => 1250
+      }
+
+      assert Translate.output_heard(message, "resp_1", "item_2") == [
+               %{
+                 "type" => "conversation.item.truncated",
+                 "item_id" => "item_2",
+                 "content_index" => 0,
+                 "audio_end_ms" => 1250
+               }
+             ]
+    end
+
+    test "defaults audio_end_ms to 0 when missing or negative" do
+      assert Translate.output_heard(%{}, "resp_1", "item_2") == [
+               %{
+                 "type" => "conversation.item.truncated",
+                 "item_id" => "item_2",
+                 "content_index" => 0,
+                 "audio_end_ms" => 0
+               }
+             ]
+
+      assert [event] = Translate.output_heard(%{"audio_end_ms" => -5}, "resp_1", "item_2")
+      assert event["audio_end_ms"] == 0
+    end
+  end
+
+  describe "output_cancelled/3" do
+    test "emits response.done with status cancelled" do
+      message = %{"type" => "agent_output_cancel", "output_index" => 2, "cause" => "app"}
+
+      assert Translate.output_cancelled(message, "resp_1", "item_2") == [
+               %{
+                 "type" => "response.done",
+                 "response" => %{"id" => "resp_1", "status" => "cancelled", "output" => []}
+               }
+             ]
+    end
+
+    test "ignores a message missing its fields" do
+      assert Translate.output_cancelled(%{}, "resp_1", "item_2") == [
+               %{
+                 "type" => "response.done",
+                 "response" => %{"id" => "resp_1", "status" => "cancelled", "output" => []}
+               }
+             ]
+    end
+  end
+
+  describe "cancel_response/0" do
+    test "maps to Omnio stop_agent_output" do
+      assert Translate.cancel_response() == %{"type" => "stop_agent_output"}
+    end
+  end
+
+  describe "truncate/2" do
+    test "maps audio_end_ms to a final played position" do
+      event = %{"type" => "conversation.item.truncate", "audio_end_ms" => 1500}
+
+      assert Translate.truncate(event, 2) ==
+               {:ok,
+                %{
+                  "type" => "position",
+                  "output_index" => 2,
+                  "played_s" => 1.5,
+                  "done" => true
+                }}
+    end
+
+    test "accepts a float audio_end_ms and zero" do
+      assert Translate.truncate(%{"audio_end_ms" => 1750.0}, 0) ==
+               {:ok,
+                %{"type" => "position", "output_index" => 0, "played_s" => 1.75, "done" => true}}
+
+      assert Translate.truncate(%{"audio_end_ms" => 0}, 1) ==
+               {:ok,
+                %{"type" => "position", "output_index" => 1, "played_s" => 0.0, "done" => true}}
+    end
+
+    test "returns an error event when audio_end_ms is missing" do
+      assert {:error, error} = Translate.truncate(%{"type" => "conversation.item.truncate"}, 0)
+      assert error["type"] == "error"
+      assert error["error"]["code"] == "invalid_truncate"
+    end
+
+    test "returns an error event when audio_end_ms is not a number" do
+      assert {:error, error} = Translate.truncate(%{"audio_end_ms" => "1500"}, 0)
+      assert error["type"] == "error"
+      assert error["error"]["code"] == "invalid_truncate"
+    end
+
+    test "returns an error event when audio_end_ms is negative" do
+      assert {:error, error} = Translate.truncate(%{"audio_end_ms" => -1}, 0)
+      assert error["type"] == "error"
+      assert error["error"]["code"] == "invalid_truncate"
+
+      assert {:error, error} = Translate.truncate(%{"audio_end_ms" => -0.5}, 0)
+      assert error["error"]["code"] == "invalid_truncate"
+    end
+  end
+
+  describe "played_position/3" do
+    test "builds an Omnio position report" do
+      assert Translate.played_position(2, 1.25, false) == %{
+               "type" => "position",
+               "output_index" => 2,
+               "played_s" => 1.25,
+               "done" => false
+             }
+    end
+
+    test "marks the final position as done" do
+      assert Translate.played_position(0, 3, true) == %{
+               "type" => "position",
+               "output_index" => 0,
+               "played_s" => 3,
+               "done" => true
+             }
+    end
+  end
+
   describe "output_ended/3" do
     test "emits audio done, item done then response done" do
       assert Translate.output_ended(%{}, "resp_1", "item_2") == [
