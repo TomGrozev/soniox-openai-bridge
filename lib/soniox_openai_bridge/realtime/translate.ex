@@ -92,8 +92,13 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   Each frame has an even number of bytes and is under 65,536 bytes.
   """
   @spec append_audio(event()) :: {:ok, [binary()]} | {:error, error_event()}
-  def append_audio(_event) do
-    raise "not implemented"
+  def append_audio(event) do
+    case map_get(event, "audio") do
+      nil -> {:ok, []}
+      "" -> {:ok, []}
+      audio when is_binary(audio) -> decode_audio(audio)
+      _other -> {:error, error_event("invalid_audio", "audio must be a base64 string")}
+    end
   end
 
   @doc """
@@ -129,56 +134,135 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   `:item_id` is the user item ID allocated by the handler.
   """
   @spec user_hearing(event(), keyword()) :: [event()]
-  def user_hearing(_message, _opts \\ []) do
-    raise "not implemented"
+  def user_hearing(message, opts \\ []) do
+    item_id = Keyword.fetch!(opts, :item_id)
+    started? = Keyword.get(opts, :started?, false)
+    hearing_events(hearing_text(message), item_id, started?)
   end
 
   @doc """
   Maps Omnio's `user_input` message to the committed and transcription events.
   """
-  @spec user_input(event(), String.t()) :: [event()]
-  def user_input(_message, _item_id) do
-    raise "not implemented"
+  @spec user_input(event(), String.t(), boolean()) :: [event()]
+  def user_input(message, item_id, started? \\ false) do
+    speech_stopped_events(started?, item_id) ++
+      [
+        %{
+          "type" => "input_audio_buffer.committed",
+          "item_id" => item_id,
+          "previous_item_id" => nil
+        },
+        %{
+          "type" => "conversation.item.input_audio_transcription.completed",
+          "item_id" => item_id,
+          "content_index" => 0,
+          "transcript" => text_value(message, "text")
+        }
+      ]
   end
 
   @doc """
   Maps Omnio's `agent_output_start` message to response and assistant item events.
   """
   @spec output_started(event(), String.t(), String.t()) :: [event()]
-  def output_started(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_started(_message, resp_id, item_id) do
+    [
+      %{
+        "type" => "response.created",
+        "response" => %{
+          "id" => resp_id,
+          "object" => "realtime.response",
+          "status" => "in_progress",
+          "output" => []
+        }
+      },
+      %{
+        "type" => "response.output_item.added",
+        "response_id" => resp_id,
+        "output_index" => 0,
+        "item" => %{
+          "id" => item_id,
+          "object" => "realtime.item",
+          "type" => "message",
+          "status" => "in_progress",
+          "role" => "assistant",
+          "content" => []
+        }
+      }
+    ]
   end
 
   @doc """
   Maps Omnio's `agent_output_text` message to assistant transcript deltas.
   """
   @spec output_text(event(), String.t(), String.t()) :: [event()]
-  def output_text(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_text(message, resp_id, item_id) do
+    [
+      output_event(
+        "response.output_audio_transcript.delta",
+        resp_id,
+        item_id,
+        %{"delta" => text_value(message, "text")}
+      )
+    ]
   end
 
   @doc """
-  Maps Omnio's `agent_output_text_end` message to transcript and item done events.
+  Maps Omnio's `agent_output_text_end` message to the transcript done event.
   """
   @spec output_text_end(event(), String.t(), String.t()) :: [event()]
-  def output_text_end(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_text_end(message, resp_id, item_id) do
+    [
+      output_event(
+        "response.output_audio_transcript.done",
+        resp_id,
+        item_id,
+        %{"transcript" => text_value(message, "text")}
+      )
+    ]
   end
 
   @doc """
   Maps Omnio's `agent_output_audio` message to one `response.output_audio.delta`.
   """
   @spec output_audio(event(), String.t(), String.t()) :: [event()]
-  def output_audio(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_audio(message, resp_id, item_id) do
+    [
+      output_event(
+        "response.output_audio.delta",
+        resp_id,
+        item_id,
+        %{"delta" => text_value(message, "audio")}
+      )
+    ]
   end
 
   @doc """
-  Maps Omnio's `agent_output_end` message to audio done and response done events.
+  Maps Omnio's `agent_output_end` message to audio done, assistant item done and
+  response done events.
   """
   @spec output_ended(event(), String.t(), String.t()) :: [event()]
-  def output_ended(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def output_ended(_message, resp_id, item_id) do
+    [
+      output_event("response.output_audio.done", resp_id, item_id),
+      %{
+        "type" => "response.output_item.done",
+        "response_id" => resp_id,
+        "output_index" => 0,
+        "item" => %{
+          "id" => item_id,
+          "object" => "realtime.item",
+          "type" => "message",
+          "status" => "completed",
+          "role" => "assistant",
+          "content" => []
+        }
+      },
+      %{
+        "type" => "response.done",
+        "response" => %{"id" => resp_id, "status" => "completed", "output" => []}
+      }
+    ]
   end
 
   @doc """
@@ -234,6 +318,85 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
         "message" => message,
         "param" => nil
       }
+    }
+  end
+
+  @max_audio_frame 65_534
+
+  defp decode_audio(audio) do
+    case Base.decode64(audio) do
+      {:ok, pcm} ->
+        {:ok, chunk_audio(pcm)}
+
+      :error ->
+        {:error, error_event("invalid_audio", "audio must be valid base64")}
+    end
+  end
+
+  defp chunk_audio(pcm) do
+    even_size = div(byte_size(pcm), 2) * 2
+    pcm = binary_part(pcm, 0, even_size)
+    split_audio(pcm)
+  end
+
+  defp split_audio(<<>>), do: []
+
+  defp split_audio(pcm) when byte_size(pcm) <= @max_audio_frame do
+    [pcm]
+  end
+
+  defp split_audio(<<chunk::binary-size(@max_audio_frame), rest::binary>>) do
+    [chunk | split_audio(rest)]
+  end
+
+  defp hearing_text(message) do
+    text_or_empty(map_get(message, "final")) <> text_or_empty(map_get(message, "nonfinal"))
+  end
+
+  defp text_or_empty(text) when is_binary(text), do: text
+  defp text_or_empty(_text), do: ""
+
+  defp hearing_events("", _item_id, false), do: []
+  defp hearing_events("", item_id, true), do: [speech_stopped(item_id)]
+  defp hearing_events(_text, _item_id, true), do: []
+  defp hearing_events(_text, item_id, false), do: [speech_started(item_id)]
+
+  defp speech_stopped_events(true, item_id), do: [speech_stopped(item_id)]
+  defp speech_stopped_events(false, _item_id), do: []
+
+  defp text_value(message, key) do
+    case map_get(message, key) do
+      text when is_binary(text) -> text
+      _other -> ""
+    end
+  end
+
+  defp output_event(type, resp_id, item_id, fields \\ %{}) do
+    Map.merge(
+      %{
+        "type" => type,
+        "response_id" => resp_id,
+        "item_id" => item_id,
+        "output_index" => 0,
+        "content_index" => 0
+      },
+      fields
+    )
+  end
+
+  defp speech_started(item_id) do
+    %{
+      "type" => "input_audio_buffer.speech_started",
+      "item_id" => item_id,
+      "audio_start_ms" => 0
+    }
+  end
+
+  defp speech_stopped(item_id) do
+    %{
+      "type" => "input_audio_buffer.speech_stopped",
+      "item_id" => item_id,
+      "audio_end_ms" => 0
     }
   end
 

@@ -26,6 +26,14 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   @type option :: {:model, String.t()} | {:call_id, String.t()}
   @type options :: [option()]
 
+  defmodule Utterance do
+    @moduledoc false
+
+    @type t :: %__MODULE__{item_id: String.t(), started?: boolean()}
+
+    defstruct [:item_id, started?: false]
+  end
+
   defmodule State do
     @moduledoc false
 
@@ -50,9 +58,11 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
             omnio: term(),
             omnio_ref: term() | nil,
             session_update: map() | nil,
+            last_session_event: map() | nil,
             session_updated?: boolean(),
             outputs: %{optional(non_neg_integer()) => output()},
             active_output: non_neg_integer() | nil,
+            user_utterance: SonioxOpenaiBridge.Realtime.Handler.Utterance.t() | nil,
             tool_calls: %{optional(String.t()) => tool_call()},
             next_id: pos_integer(),
             client_queue: [{:text | :binary, binary()}],
@@ -72,7 +82,9 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
       :omnio,
       :omnio_ref,
       :session_update,
+      :last_session_event,
       :active_output,
+      :user_utterance,
       :started_at_ms,
       :max_call_timer,
       :position_timer,
@@ -179,6 +191,9 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     case JSON.decode(payload) do
       {:ok, %{"type" => "session.update"} = event} ->
         handle_session_update(event, state)
+
+      {:ok, %{"type" => "input_audio_buffer.append"} = event} ->
+        handle_client_append(event, state)
 
       {:ok, %{"type" => type}} when is_binary(type) ->
         Logger.debug("ignoring client event", call_id: state.call_id, event: type)
@@ -298,10 +313,67 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     :ok
   end
 
+  defp handle_client_append(event, state) do
+    case Translate.append_audio(event) do
+      {:ok, []} ->
+        {:ok, state}
+
+      {:ok, chunks} ->
+        Logger.debug("forwarding client audio",
+          call_id: state.call_id,
+          bytes: Enum.reduce(chunks, 0, fn chunk, acc -> acc + byte_size(chunk) end)
+        )
+
+        ensure_create_then_send_audio(chunks, state)
+
+      {:error, error} ->
+        push_client(state, [error])
+    end
+  end
+
+  defp ensure_create_then_send_audio(chunks, %State{session_update: nil} = state) do
+    session_event =
+      state.last_session_event || %{"type" => "session.update", "session" => %{}}
+
+    opts = [
+      default_voice: state.config.omnio_voice,
+      max_duration_ms: max_call_duration_ms()
+    ]
+
+    case Translate.build_create(session_event, opts) do
+      {:error, error} ->
+        fail_call(state, :session_too_large, error)
+
+      {:ok, create} ->
+        case send_create(session_event, create, state) do
+          {:ok, state} -> send_audio_chunks(chunks, state)
+          stop -> stop
+        end
+    end
+  end
+
+  defp ensure_create_then_send_audio(chunks, state), do: send_audio_chunks(chunks, state)
+
+  defp send_audio_chunks([], state), do: {:ok, state}
+
+  defp send_audio_chunks([chunk | rest], state) do
+    case send_omnio_frame(state, {:binary, chunk}) do
+      {:ok, state} ->
+        send_audio_chunks(rest, state)
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not send audio to Omnio")
+        )
+    end
+  end
+
   defp handle_session_update(event, %State{session_update: nil} = state) do
     case Translate.validate_session_update(event) do
       {:error, error} ->
-        push_client(state, [error])
+        push_client(%{state | last_session_event: event}, [error])
 
       :ok ->
         build_and_send_create(event, state)
@@ -502,10 +574,174 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     )
   end
 
+  defp handle_omnio_message("user_hearing", message, %State{user_utterance: nil} = state) do
+    case hearing_text(message) do
+      "" -> {:ok, state}
+      text -> handle_user_hearing(message, text, state)
+    end
+  end
+
+  defp handle_omnio_message("user_hearing", message, state) do
+    handle_user_hearing(message, hearing_text(message), state)
+  end
+
+  defp handle_omnio_message("user_input", message, state) do
+    {item_id, started?, state} = current_utterance(state)
+    events = Translate.user_input(message, item_id, started?)
+    push_events(%{state | user_utterance: nil}, events)
+  end
+
+  defp handle_omnio_message("agent_output_start", message, state) do
+    case Map.get(message, "output_index") do
+      output_index when is_integer(output_index) ->
+        {resp_id, state} = allocate_id(state, "resp")
+        {item_id, state} = allocate_id(state, "item")
+
+        output = %{
+          resp_id: resp_id,
+          item_id: item_id,
+          bytes_sent: 0,
+          started_at_ms: System.monotonic_time(:millisecond)
+        }
+
+        state = %{
+          state
+          | outputs: Map.put(state.outputs, output_index, output),
+            active_output: output_index
+        }
+
+        push_events(state, Translate.output_started(message, resp_id, item_id))
+
+      _other ->
+        Logger.debug("ignoring Omnio output start", call_id: state.call_id)
+        {:ok, state}
+    end
+  end
+
+  defp handle_omnio_message("agent_output_text", message, state) do
+    with_output(state, message, fn output ->
+      push_events(state, Translate.output_text(message, output.resp_id, output.item_id))
+    end)
+  end
+
+  defp handle_omnio_message("agent_output_text_end", message, state) do
+    with_output(state, message, fn output ->
+      push_events(state, Translate.output_text_end(message, output.resp_id, output.item_id))
+    end)
+  end
+
+  defp handle_omnio_message("agent_output_audio", message, state) do
+    with_output(state, message, fn output ->
+      output_index = message["output_index"]
+
+      updated = %{
+        output
+        | bytes_sent: output.bytes_sent + decoded_audio_bytes(message["audio"])
+      }
+
+      state = %{state | outputs: Map.put(state.outputs, output_index, updated)}
+      push_events(state, Translate.output_audio(message, output.resp_id, output.item_id))
+    end)
+  end
+
+  defp handle_omnio_message("agent_output_end", message, state) do
+    output_index = message["output_index"]
+
+    case Map.pop(state.outputs, output_index) do
+      {nil, _remaining} ->
+        ignore_unknown_output("agent_output_end", message, state)
+
+      {output, remaining} ->
+        state = %{
+          state
+          | outputs: remaining,
+            active_output: clear_active_output(state.active_output, output_index)
+        }
+
+        push_events(state, Translate.output_ended(message, output.resp_id, output.item_id))
+    end
+  end
+
   defp handle_omnio_message(type, _message, state) do
     Logger.debug("ignoring Omnio message", call_id: state.call_id, event: type)
     {:ok, state}
   end
+
+  defp handle_user_hearing(message, text, state) do
+    {utterance, state} = ensure_utterance(state)
+
+    events =
+      Translate.user_hearing(message,
+        item_id: utterance.item_id,
+        started?: utterance.started?
+      )
+
+    utterance = %{utterance | started?: text != ""}
+    push_events(%{state | user_utterance: utterance}, events)
+  end
+
+  defp clear_active_output(output_index, output_index), do: nil
+  defp clear_active_output(active_output, _output_index), do: active_output
+
+  defp hearing_text(message) do
+    text_or_empty(message, "final") <> text_or_empty(message, "nonfinal")
+  end
+
+  defp text_or_empty(message, key) do
+    case Map.get(message, key) do
+      value when is_binary(value) -> value
+      _other -> ""
+    end
+  end
+
+  defp ensure_utterance(%State{user_utterance: %Utterance{} = utterance} = state),
+    do: {utterance, state}
+
+  defp ensure_utterance(state) do
+    {item_id, state} = allocate_id(state, "item")
+    {%Utterance{item_id: item_id}, state}
+  end
+
+  defp current_utterance(%State{user_utterance: %Utterance{} = utterance} = state),
+    do: {utterance.item_id, utterance.started?, state}
+
+  defp current_utterance(state) do
+    {item_id, state} = allocate_id(state, "item")
+    {item_id, false, state}
+  end
+
+  defp allocate_id(state, prefix) do
+    id = "#{prefix}_#{state.next_id}"
+    {id, %{state | next_id: state.next_id + 1}}
+  end
+
+  defp with_output(state, message, fun) do
+    case Map.fetch(state.outputs, message["output_index"]) do
+      {:ok, output} -> fun.(output)
+      :error -> ignore_unknown_output(message["type"], message, state)
+    end
+  end
+
+  defp ignore_unknown_output(type, _message, state) do
+    Logger.debug("ignoring Omnio output event",
+      call_id: state.call_id,
+      event: type
+    )
+
+    {:ok, state}
+  end
+
+  defp decoded_audio_bytes(audio) when is_binary(audio) do
+    case Base.decode64(audio) do
+      {:ok, decoded} -> byte_size(decoded)
+      :error -> 0
+    end
+  end
+
+  defp decoded_audio_bytes(_audio), do: 0
+
+  defp push_events(state, []), do: {:ok, state}
+  defp push_events(state, events), do: push_client(state, events)
 
   defp push_client(state, events) do
     frames = Enum.map(events, fn event -> {:text, JSON.encode!(event)} end)
@@ -525,15 +761,17 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
           queued_client_bytes: queued
       }
 
-      if state.flush_timer do
-        _ = Process.cancel_timer(state.flush_timer)
-      end
-
-      token = make_ref()
-      timer = Process.send_after(self(), {:flush_client_queue, token}, 2)
-      {:ok, %{state | flush_timer: timer, flush_token: token}}
+      arm_flush_timer(state)
     end
   end
+
+  defp arm_flush_timer(%State{flush_timer: nil} = state) do
+    token = make_ref()
+    timer = Process.send_after(self(), {:flush_client_queue, token}, 2)
+    {:ok, %{state | flush_timer: timer, flush_token: token}}
+  end
+
+  defp arm_flush_timer(state), do: {:ok, state}
 
   defp fail_call(state, reason, error) do
     if omnio_failure?(reason) do

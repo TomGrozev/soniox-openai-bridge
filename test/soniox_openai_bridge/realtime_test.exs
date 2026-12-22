@@ -268,7 +268,7 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     assert_single_error_and_close(client)
   end
 
-  test "batched client errors over 512 KiB cumulative queue send one error and close" do
+  test "batched client errors flush as separate errors without tripping the client backlog" do
     enable_realtime()
     _fake = start_fake_omnio()
     client = connect_client()
@@ -279,10 +279,11 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     events = for _ <- 1..3_600, do: %{"type" => "session.update"}
     assert :ok = RealtimeClient.send_batch(client, events)
 
-    assert_receive {:realtime_client, ^client, {:text, %{"type" => "error"} = error}}, 5_000
-    assert error["error"]["code"] == "client_backlog_exceeded"
-    assert_receive {:realtime_client, ^client, {:close, 1000, _reason}}, 2_000
-    refute_receive {:realtime_client, ^client, {:text, _another}}, 200
+    errors = collect_error_events(client, [])
+    assert length(errors) >= 2
+    assert Enum.all?(errors, &(&1["error"]["code"] == "session_already_configured"))
+    refute Enum.any?(errors, &(&1["error"]["code"] == "client_backlog_exceeded"))
+    refute_receive {:realtime_client, ^client, {:close, _, _}}, 200
   end
 
   test "start and end logs carry call_id and end reason and telemetry fires" do
@@ -429,6 +430,15 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
 
     assert_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], _create_json}, 2_000
     omnio
+  end
+
+  defp collect_error_events(client, acc) do
+    receive do
+      {:realtime_client, ^client, {:text, %{"type" => "error"} = error}} ->
+        collect_error_events(client, [error | acc])
+    after
+      300 -> Enum.reverse(acc)
+    end
   end
 
   defp assert_single_error_and_close(client) do
