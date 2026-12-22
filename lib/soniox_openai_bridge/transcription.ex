@@ -12,65 +12,32 @@ defmodule SonioxOpenaiBridge.Transcription do
 
   @max_upload_bytes 25 * 1024 * 1024
   @read_chunk_bytes 64 * 1024
-  @context_key {__MODULE__, :log_context}
-  @sent_key {__MODULE__, :response_sent}
 
+  @doc """
+  Handles `POST /v1/audio/transcriptions`, decoding a multipart audio upload and
+  returning the Soniox transcript as JSON.
+  """
   @spec handle(Plug.Conn.t()) :: Plug.Conn.t()
   def handle(conn) do
     started = System.monotonic_time(:millisecond)
     config = Application.fetch_env!(:soniox_openai_bridge, Config)
 
-    try do
-      Process.put(@context_key, %{model: config.stt_model, format: "unknown", bytes: 0})
-      Process.put(@sent_key, false)
+    case content_length(conn) do
+      {:ok, length} when length > @max_upload_bytes ->
+        {conn, _result} = consume_capped(conn)
 
-      case content_length(conn) do
-        {:ok, length} when length > @max_upload_bytes ->
-          {conn, _result} = consume_capped(conn)
+        fail(
+          conn,
+          413,
+          "transcription audio exceeds 25 MB limit",
+          config.stt_model,
+          "unknown",
+          length,
+          started
+        )
 
-          fail(
-            conn,
-            413,
-            "transcription audio exceeds 25 MB limit",
-            config.stt_model,
-            "unknown",
-            length,
-            started
-          )
-
-        _other ->
-          read_and_process(conn, config, started)
-      end
-    rescue
-      exception ->
-        handle_exception(conn, exception, config, started)
-    after
-      Process.delete(@context_key)
-      Process.delete(@sent_key)
-    end
-  end
-
-  defp handle_exception(conn, exception, config, started) do
-    if Process.get(@sent_key) do
-      conn
-    else
-      context =
-        Process.get(@context_key) ||
-          %{model: config.stt_model, format: "unknown", bytes: 0}
-
-      message = "Soniox transcription failed: " <> inspect(exception.__struct__)
-
-      log(
-        :warning,
-        "stt failed: " <> message,
-        context.model,
-        context.format,
-        context.bytes,
-        502,
-        started
-      )
-
-      send_json_error(conn, 502, message)
+      _other ->
+        read_and_process(conn, config, started)
     end
   end
 
@@ -248,7 +215,6 @@ defmodule SonioxOpenaiBridge.Transcription do
 
   defp transcribe(conn, audio, model, language, format, started) do
     bytes = byte_size(audio)
-    Process.put(@context_key, %{model: model, format: format, bytes: bytes})
 
     case Soniox.transcribe(audio, model, language) do
       {:ok, text} ->
@@ -275,6 +241,7 @@ defmodule SonioxOpenaiBridge.Transcription do
 
   defp log(level, message, model, format, bytes, status, started) do
     metadata = [
+      endpoint: "/v1/audio/transcriptions",
       model: model,
       format: format,
       bytes: bytes,
@@ -289,13 +256,9 @@ defmodule SonioxOpenaiBridge.Transcription do
   end
 
   defp send_json(conn, status, payload) do
-    conn =
-      conn
-      |> put_resp_content_type("application/json")
-      |> send_resp(status, JSON.encode!(payload))
-
-    Process.put(@sent_key, true)
     conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, JSON.encode!(payload))
   end
 
   defp send_json_error(conn, status, message) do

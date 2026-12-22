@@ -196,23 +196,7 @@ defmodule SonioxOpenaiBridge.SpeechTest do
 
   test "logs one info line per request with metadata and never the speech text" do
     secret = "TOP SECRET café"
-
-    path =
-      Path.join(System.tmp_dir!(), "soniox_speech_log_#{System.unique_integer([:positive])}.log")
-
-    handler = :"soniox_speech_test_handler_#{System.unique_integer([:positive])}"
-
-    on_exit(fn ->
-      :logger.remove_handler(handler)
-      File.rm(path)
-    end)
-
-    :ok =
-      :logger.add_handler(handler, :logger_std_h, %{
-        level: :all,
-        config: %{type: {:file, String.to_charlist(path)}},
-        formatter: {LogFormatter, %{}}
-      })
+    path = attach_log_handler()
 
     fake = start_fake()
     task = start_speech_request(%{"input" => secret, "voice" => "Alice"})
@@ -239,6 +223,7 @@ defmodule SonioxOpenaiBridge.SpeechTest do
     assert entry["level"] == "info"
 
     assert %{
+             "endpoint" => "/v1/audio/speech",
              "voice" => "Alice",
              "format" => "mp3",
              "characters" => characters,
@@ -249,6 +234,65 @@ defmodule SonioxOpenaiBridge.SpeechTest do
 
     assert characters == 15
     assert is_integer(duration_ms) and duration_ms >= 0
+  end
+
+  test "logs one warning line with the Soniox error and never the speech text" do
+    secret = "TOP SECRET speech text"
+    path = attach_log_handler()
+
+    fake = start_fake()
+    task = start_json_request(%{"input" => secret})
+
+    sock = receive_connected()
+    {options, _text_frame} = await_stream(sock)
+    stream_id = options["stream_id"]
+
+    send(
+      sock,
+      {:fake_send,
+       JSON.encode!(%{stream_id: stream_id, error_code: 500, error_message: "voices exhausted"})}
+    )
+
+    response = await_task(task)
+    assert response.status == 502
+    FakeSoniox.stop(fake)
+    Logger.flush()
+
+    raw_log = File.read!(path)
+    refute String.contains?(raw_log, secret)
+
+    entries =
+      raw_log
+      |> String.split("\n", trim: true)
+      |> Enum.map(&JSON.decode!/1)
+      |> Enum.filter(&(&1["message"] =~ "speech failed"))
+
+    assert [entry] = entries
+    assert entry["level"] == "warning"
+    assert entry["message"] == "speech failed: Soniox TTS error: voices exhausted"
+    assert entry["metadata"]["endpoint"] == "/v1/audio/speech"
+    assert entry["metadata"]["status"] == 502
+  end
+
+  defp attach_log_handler do
+    path =
+      Path.join(System.tmp_dir!(), "soniox_speech_log_#{System.unique_integer([:positive])}.log")
+
+    handler = :"soniox_speech_test_handler_#{System.unique_integer([:positive])}"
+
+    on_exit(fn ->
+      :logger.remove_handler(handler)
+      File.rm(path)
+    end)
+
+    :ok =
+      :logger.add_handler(handler, :logger_std_h, %{
+        level: :all,
+        config: %{type: {:file, String.to_charlist(path)}},
+        formatter: {LogFormatter, %{}}
+      })
+
+    path
   end
 
   defp start_fake do

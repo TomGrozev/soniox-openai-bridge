@@ -152,7 +152,7 @@ defmodule SonioxOpenaiBridge.Speech do
 
           {:error, _reason} ->
             Task.shutdown(task, :brutal_kill)
-            log_request(meta, 0, started, 200)
+            log_request(:info, "speech request", meta, 0, started, 200)
             conn
         end
 
@@ -164,15 +164,8 @@ defmodule SonioxOpenaiBridge.Speech do
         Process.demonitor(ref, [:flush])
         respond_error(conn, meta, 0, started, status, message)
 
-      {:DOWN, ^ref, :process, _pid, reason} ->
-        respond_error(
-          conn,
-          meta,
-          0,
-          started,
-          502,
-          "Soniox speech synthesis failed: #{inspect(reason)}"
-        )
+      {:DOWN, ^ref, :process, _pid, _reason} ->
+        respond_error(conn, meta, 0, started, 502, "Soniox speech synthesis failed")
     end
   end
 
@@ -187,22 +180,22 @@ defmodule SonioxOpenaiBridge.Speech do
 
           {:error, _reason} ->
             Task.shutdown(task, :brutal_kill)
-            log_request(meta, bytes, started, 200)
+            log_request(:info, "speech request", meta, bytes, started, 200)
             conn
         end
 
       {^ref, :ok} ->
         Process.demonitor(ref, [:flush])
-        log_request(meta, bytes, started, 200)
+        log_request(:info, "speech request", meta, bytes, started, 200)
         conn
 
-      {^ref, {:error, %{status: status}}} ->
+      {^ref, {:error, %{status: status, message: message}}} ->
         Process.demonitor(ref, [:flush])
-        log_request(meta, bytes, started, status)
+        log_failure(meta, bytes, started, status, message)
         conn
 
       {:DOWN, ^ref, :process, _pid, _reason} ->
-        log_request(meta, bytes, started, 502)
+        log_failure(meta, bytes, started, 502, "Soniox speech synthesis failed")
         conn
     end
   end
@@ -214,7 +207,7 @@ defmodule SonioxOpenaiBridge.Speech do
   end
 
   defp respond_error(conn, meta, bytes, started, status, message) do
-    log_request(meta, bytes, started, status)
+    log_failure(meta, bytes, started, status, message)
 
     conn
     |> put_resp_content_type("application/json", nil)
@@ -224,15 +217,25 @@ defmodule SonioxOpenaiBridge.Speech do
     )
   end
 
-  defp log_request(meta, bytes, started, status) do
-    Logger.info("speech request",
+  defp log_failure(meta, bytes, started, status, message) do
+    log_request(:warning, "speech failed: " <> message, meta, bytes, started, status)
+  end
+
+  defp log_request(level, message, meta, bytes, started, status) do
+    metadata = [
+      endpoint: "/v1/audio/speech",
       voice: meta.voice,
       format: meta.format,
       characters: meta.characters,
       bytes: bytes,
       duration_ms: System.monotonic_time(:millisecond) - started,
       status: status
-    )
+    ]
+
+    case level do
+      :info -> Logger.info(message, metadata)
+      :warning -> Logger.warning(message, metadata)
+    end
   end
 
   defp read_full_body(conn, acc) do

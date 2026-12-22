@@ -19,6 +19,7 @@ defmodule SonioxOpenaiBridge.LogFormatter do
     :pid,
     :time,
     :report_cb,
+    :error_logger,
     :conn,
     :plug,
     :websock,
@@ -41,11 +42,109 @@ defmodule SonioxOpenaiBridge.LogFormatter do
   end
 
   defp format_message(event) do
-    event
-    |> Logger.Formatter.format_event(:infinity)
-    |> IO.chardata_to_string()
-    |> String.replace_invalid()
+    case crash_report_summary(event) do
+      {:ok, summary} ->
+        summary
+
+      :error ->
+        event
+        |> Logger.Formatter.format_event(:infinity)
+        |> IO.chardata_to_string()
+        |> String.replace_invalid()
+    end
   end
+
+  # OTP crash reports carry the exception message, last message, args and process
+  # state. Log only the label, exception module and stack locations.
+  defp crash_report_summary(%{msg: {:report, %{label: label} = report}}) do
+    {:ok, crash_summary(label, report_reason(report))}
+  end
+
+  defp crash_report_summary(_event), do: :error
+
+  defp report_reason(%{reason: reason}), do: reason
+
+  defp report_reason(%{report: report}) when is_list(report) do
+    case Keyword.fetch(report, :reason) do
+      {:ok, reason} -> reason
+      :error -> nil
+    end
+  end
+
+  defp report_reason(%{report: report}) when is_map(report), do: Map.get(report, :reason)
+  defp report_reason(_report), do: nil
+
+  defp crash_summary(label, reason) do
+    summary = [safe_label(label), reason_part(reason), stacktrace_part(reason)]
+    "crash report: " <> Enum.join(Enum.reject(summary, &is_nil/1), " | ")
+  end
+
+  defp safe_label(label) when is_atom(label), do: Atom.to_string(label)
+
+  defp safe_label(label) when is_tuple(label) do
+    label |> Tuple.to_list() |> Enum.map_join(".", &safe_label/1)
+  end
+
+  defp safe_label(_label), do: "unknown"
+
+  defp reason_part({exception, stacktrace}) when is_list(stacktrace) do
+    _ = stacktrace
+    exception_part(exception)
+  end
+
+  defp reason_part(reason), do: exception_part(reason)
+
+  defp exception_part(exception) when is_exception(exception) do
+    "exception: " <> inspect(exception.__struct__)
+  end
+
+  defp exception_part(reason) when is_atom(reason), do: "reason: " <> Atom.to_string(reason)
+  defp exception_part(_reason), do: nil
+
+  defp stacktrace_part({_exception, stacktrace}) when is_list(stacktrace) do
+    frames = Enum.map(stacktrace, &stack_frame/1)
+    if frames == [], do: nil, else: "stacktrace: " <> Enum.join(frames, "; ")
+  end
+
+  defp stacktrace_part(_reason), do: nil
+
+  defp stack_frame({module, function, arity_or_args, location})
+       when is_atom(module) and is_atom(function) do
+    arity = if is_list(arity_or_args), do: length(arity_or_args), else: arity_or_args
+    mfa = "#{inspect(module)}.#{Atom.to_string(function)}/#{arity}"
+    location_text = stack_location(location)
+
+    if location_text, do: mfa <> " " <> location_text, else: mfa
+  end
+
+  defp stack_frame(_frame), do: "unknown"
+
+  defp stack_location(location) when is_list(location) or is_map(location) do
+    file = location_value(location, :file)
+    line = location_value(location, :line)
+
+    case {file_name(file), line} do
+      {nil, nil} -> nil
+      {nil, line} -> "line #{line}"
+      {file, nil} -> file
+      {file, line} -> "#{file}:#{line}"
+    end
+  end
+
+  defp stack_location(_location), do: nil
+
+  defp location_value(location, key) when is_list(location), do: Keyword.get(location, key)
+  defp location_value(location, key) when is_map(location), do: Map.get(location, key)
+
+  defp file_name(file) when is_binary(file), do: String.replace_invalid(file)
+
+  defp file_name(file) when is_list(file) do
+    file |> List.to_string() |> String.replace_invalid()
+  rescue
+    _error -> nil
+  end
+
+  defp file_name(_file), do: nil
 
   defp iso8601(microseconds) do
     microseconds

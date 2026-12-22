@@ -27,3 +27,11 @@ _Avoid_: delegation, function call output
 **Answer cut**:
 Shortening a chat answer that is too large for Omnio's `tool_result` limit (65,536 bytes), with a note that it was cut.
 _Avoid_: truncation (that means **Played position**)
+
+**Call process**:
+The single `WebSock` process that owns one `/v1/realtime` call: the client socket, the **Omnio** connection, timers and generated IDs.
+_Avoid_: call worker, session process
+
+**TTS pool**:
+The supervised `Speech.Pool` process that keeps warm Soniox TTS WebSocket connections and schedules synthesis streams across them.
+_Avoid_: TTS cache, synthesizer pool

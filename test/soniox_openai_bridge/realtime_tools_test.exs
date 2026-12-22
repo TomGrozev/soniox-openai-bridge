@@ -72,6 +72,55 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
     end
   end
 
+  test "play_animation outputs forward raw results and finish the response" do
+    {client, omnio} = ready_call()
+
+    for {call_id, status} <- [
+          {"call_anim_started", "started"},
+          {"call_anim_cancelled", "cancelled"}
+        ] do
+      send(
+        omnio,
+        {:fake_send,
+         %{
+           "type" => "tool_call",
+           "call_id" => call_id,
+           "name" => "play_animation",
+           "arguments" => ~s({"effect":"confetti"})
+         }}
+      )
+
+      events = recv_client_events(client, 5)
+      assert Enum.map(events, & &1["type"]) == @tool_events
+      resp_id = hd(events)["response"]["id"]
+
+      raw = JSON.encode!(%{"status" => status, "effect" => "confetti"})
+
+      assert :ok =
+               RealtimeClient.send_event(client, %{
+                 "type" => "conversation.item.create",
+                 "item" => %{
+                   "type" => "function_call_output",
+                   "call_id" => call_id,
+                   "output" => raw
+                 }
+               })
+
+      tool_result = recv_omnio_json(omnio)
+
+      assert tool_result == %{
+               "type" => "tool_result",
+               "call_id" => call_id,
+               "result" => raw
+             }
+
+      done = recv_client_event_of_type(client, "response.done")
+      assert done["response"]["id"] == resp_id
+      assert done["response"]["status"] == "completed"
+      refute_receive {:realtime_client, ^client, {:text, %{"type" => "error"}}}, 100
+    end
+  end
+
   test "a 70 KB answer is cut to a valid UTF-8 prefix ending in the cut note" do
     {client, omnio} = ready_call()
     answer = String.duplicate("é", 35_000)

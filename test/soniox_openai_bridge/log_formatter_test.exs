@@ -1,9 +1,22 @@
+defmodule SonioxOpenaiBridge.LogFormatterTest.CrashServer do
+  @moduledoc false
+
+  use GenServer
+
+  def init(secret), do: {:ok, %{secret: secret}}
+
+  def handle_call({:boom, secret}, _from, _state) do
+    raise ArgumentError, "exception #{secret}"
+  end
+end
+
 defmodule SonioxOpenaiBridge.LogFormatterTest do
   use ExUnit.Case, async: true
 
   require Logger
 
   alias SonioxOpenaiBridge.LogFormatter
+  alias SonioxOpenaiBridge.LogFormatterTest.CrashServer
 
   @keys ~w(time level message metadata)
 
@@ -107,6 +120,54 @@ defmodule SonioxOpenaiBridge.LogFormatterTest do
     assert decoded["metadata"]["{1, 2}"] == "tuple key"
     assert decoded["metadata"]["empty"] == []
     assert decoded["metadata"]["improper"] == [1, 2]
+  end
+
+  test "redacts a real GenServer crash report to label, exception type and stack locations" do
+    secret = "CRASH_SECRET_#{System.unique_integer([:positive])}"
+
+    path =
+      Path.join(System.tmp_dir!(), "soniox_crash_log_#{System.unique_integer([:positive])}.log")
+
+    handler = :"soniox_crash_test_handler_#{System.unique_integer([:positive])}"
+
+    on_exit(fn ->
+      :logger.remove_handler(handler)
+      File.rm(path)
+    end)
+
+    :ok =
+      :logger.add_handler(handler, :logger_std_h, %{
+        level: :all,
+        config: %{type: {:file, String.to_charlist(path)}},
+        formatter: {LogFormatter, %{}}
+      })
+
+    {:ok, pid} = GenServer.start(CrashServer, secret)
+
+    try do
+      GenServer.call(pid, {:boom, secret})
+    catch
+      :exit, _reason -> :ok
+    end
+
+    Logger.flush()
+
+    raw_log = File.read!(path)
+    refute raw_log =~ secret
+
+    entries =
+      raw_log
+      |> String.split("\n", trim: true)
+      |> Enum.map(&JSON.decode!/1)
+
+    assert [entry] = Enum.filter(entries, &(&1["message"] =~ "CrashServer"))
+    assert entry["level"] == "error"
+    assert entry["message"] =~ "gen_server.terminate"
+    assert entry["message"] =~ "exception: ArgumentError"
+    assert entry["message"] =~ "CrashServer.handle_call/3"
+    assert entry["message"] =~ "log_formatter_test.exs"
+    refute Map.has_key?(entry["metadata"], "crash_reason")
+    refute Map.has_key?(entry["metadata"], "error_logger")
   end
 
   test "the default handler uses the JSON-line formatter" do

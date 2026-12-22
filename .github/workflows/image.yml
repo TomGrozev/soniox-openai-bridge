@@ -169,6 +169,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ needs.version.outputs.version }}
+            type=sha,prefix=sha-
 
       - name: Build and push (multi-arch, via bake)
         uses: docker/bake-action@v7

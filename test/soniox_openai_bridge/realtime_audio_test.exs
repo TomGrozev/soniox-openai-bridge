@@ -338,6 +338,15 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       assert create["output_sample_rate"] == 24_000
       assert recv_binary_frame(omnio) == pcm
 
+      send(omnio, {:fake_send, %{"type" => "interaction_ready"}})
+      updated = recv_client_event_of_type(client, "session.updated")
+
+      assert updated["session"]["audio"]["input"]["format"] ==
+               %{"type" => "audio/pcm", "rate" => 24_000}
+
+      assert updated["session"]["audio"]["output"]["format"] ==
+               %{"type" => "audio/pcm", "rate" => 24_000}
+
       more_pcm = <<5, 6>>
       assert :ok = RealtimeClient.send_event(client, append_event(more_pcm))
       assert recv_binary_frame(omnio) == more_pcm

@@ -23,5 +23,9 @@ config :logger, :default_formatter,
     :model,
     :event,
     :reason,
-    :requested_voice
+    :requested_voice,
+    :endpoint,
+    :input_audio_seconds,
+    :output_audio_seconds,
+    :tool_count
   ]

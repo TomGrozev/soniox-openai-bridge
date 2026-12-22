@@ -290,6 +290,7 @@ defmodule SonioxOpenaiBridge.TranscriptionTest do
     assert line =~ "stt failed:"
     entry = JSON.decode!(line)
     assert entry["level"] == "warning"
+    assert entry["metadata"]["endpoint"] == "/v1/audio/transcriptions"
     assert entry["metadata"]["status"] == 413
     assert entry["metadata"]["duration_ms"] >= 0
   end
@@ -336,6 +337,7 @@ defmodule SonioxOpenaiBridge.TranscriptionTest do
     entry = JSON.decode!(line)
     assert entry["level"] == "info"
     assert entry["message"] == "stt completed"
+    assert entry["metadata"]["endpoint"] == "/v1/audio/transcriptions"
     assert entry["metadata"]["model"] == "stt-rt-v6"
     assert entry["metadata"]["format"] == "webm"
     assert entry["metadata"]["bytes"] == byte_size(audio)
@@ -382,6 +384,7 @@ defmodule SonioxOpenaiBridge.TranscriptionTest do
     entry = JSON.decode!(line)
     assert entry["level"] == "warning"
     assert entry["message"] =~ "bad key"
+    assert entry["metadata"]["endpoint"] == "/v1/audio/transcriptions"
     assert entry["metadata"]["model"] == "stt-rt-v6"
     assert entry["metadata"]["format"] == "webm"
     assert entry["metadata"]["bytes"] == byte_size(audio)
@@ -407,6 +410,7 @@ defmodule SonioxOpenaiBridge.TranscriptionTest do
     assert [line] = String.split(File.read!(log_path), "\n", trim: true)
     entry = JSON.decode!(line)
     assert entry["level"] == "warning"
+    assert entry["metadata"]["endpoint"] == "/v1/audio/transcriptions"
     assert entry["metadata"]["status"] == 400
     assert entry["metadata"]["duration_ms"] >= 0
   end

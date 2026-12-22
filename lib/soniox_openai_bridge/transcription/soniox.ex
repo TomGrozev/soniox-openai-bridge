@@ -4,7 +4,6 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
   alias SonioxOpenaiBridge.Config
 
   @control_tokens ["<end>", "<fin>"]
-  @default_stt_base_url "https://api.soniox.com"
   @audio_chunk 256 * 1024
   @timeout_ms 30_000
   @upload_timeout_ms 120_000
@@ -24,7 +23,7 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
   def transcribe(audio, model, language)
       when is_binary(audio) and is_binary(model) and (is_binary(language) or is_nil(language)) do
     config = Application.fetch_env!(:soniox_openai_bridge, Config)
-    base_url = stt_base_url(config)
+    base_url = Application.fetch_env!(:soniox_openai_bridge, :stt_base_url)
 
     if String.contains?(model, "async") do
       transcribe_async(audio, model, language, config.api_key, base_url)
@@ -32,17 +31,6 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
       transcribe_realtime(audio, model, language, config.api_key, base_url)
     end
   end
-
-  defp stt_base_url(config) do
-    case Application.fetch_env!(:soniox_openai_bridge, :stt_base_url) do
-      @default_stt_base_url -> region_stt_base_url(config.region)
-      base_url -> base_url
-    end
-  end
-
-  defp region_stt_base_url(:us), do: "https://api.soniox.com"
-  defp region_stt_base_url(:eu), do: "https://api.eu.soniox.com"
-  defp region_stt_base_url(:jp), do: "https://api.jp.soniox.com"
 
   defp transcribe_async(audio, model, language, api_key, base_url) do
     base_url = String.trim_trailing(base_url, "/")

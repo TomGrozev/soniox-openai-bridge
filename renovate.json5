@@ -7,6 +7,7 @@
     "mix",
     "github-actions",
     "dockerfile",
+    "asdf",
     "custom.regex",
   ],
   packageRules: [
@@ -15,9 +16,14 @@
       matchDatasources: ["docker"],
       matchDepNames: ["cgr.dev/chainguard/wolfi-base"],
       groupName: "wolfi-base",
-      pinDigests: true,
       automerge: true,
       platformAutomerge: true,
+    },
+    {
+      description: "Group Elixir updates from .tool-versions and the Dockerfile zip",
+      matchManagers: ["asdf", "custom.regex"],
+      matchPackageNames: ["elixir-lang/elixir"],
+      groupName: "elixir",
     },
   ],
   customManagers: [

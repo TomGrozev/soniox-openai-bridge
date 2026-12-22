@@ -46,23 +46,38 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   end
 
   @doc """
-  Checks a `session.update` event for a supported PCM16 audio format.
+  Checks a `session.update` event for a map session with a supported PCM16 audio format.
   """
   @spec validate_session_update(event()) :: :ok | {:error, error_event()}
   def validate_session_update(event) do
-    session = map_get(event, "session")
-    audio = map_get(session, "audio")
+    case map_get(event, "session") do
+      session when is_map(session) ->
+        validate_session_format(session)
 
-    formats = [
-      map_get(map_get(audio, "input"), "format"),
-      map_get(map_get(audio, "output"), "format")
-    ]
-
-    if Enum.all?(formats, &supported_format?/1) do
-      :ok
-    else
-      {:error, error_event("unsupported_audio_format", "only 24 kHz PCM16 audio is supported")}
+      _other ->
+        {:error, error_event("invalid_session_update", "session must be an object")}
     end
+  end
+
+  @doc """
+  Returns a `session.update` event using 24 kHz PCM16 audio formats.
+
+  A rejected `session.update` is kept for a later deferred `create` and the
+  `session.updated` echo; normalizing it keeps those on PCM16 instead of the
+  rejected format.
+  """
+  @spec pcm16_session_update(event()) :: event()
+  def pcm16_session_update(event) do
+    session = map_or_empty(map_get(event, "session"))
+    audio = map_or_empty(map_get(session, "audio"))
+    format = %{"type" => "audio/pcm", "rate" => 24_000}
+
+    audio =
+      audio
+      |> Map.put("input", Map.put(map_or_empty(audio["input"]), "format", format))
+      |> Map.put("output", Map.put(map_or_empty(audio["output"]), "format", format))
+
+    Map.put(event, "session", Map.put(session, "audio", audio))
   end
 
   @doc """
@@ -135,24 +150,29 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   @doc """
   Maps a client `function_call_output` item to Omnio's `tool_result` message.
 
-  Completed, failed and deferred outputs map to result or error text. Answers over
-  65,536 bytes are cut at a UTF-8 boundary with a note.
+  `generate_chat_completion` completed, failed, deferred and cancelled outputs map
+  to result or error text. `play_animation` outputs and statuses outside that
+  contract forward the raw output as the result. Answers over 65,536 bytes are cut
+  at a UTF-8 boundary with a note.
   """
-  @spec function_call_output(event()) :: {:ok, map()} | {:error, error_event()}
-  def function_call_output(%{"item" => item}) when is_map(item), do: function_call_output(item)
+  @spec function_call_output(event(), String.t() | nil) :: {:ok, map()} | {:error, error_event()}
+  def function_call_output(event, tool_name \\ nil)
 
-  def function_call_output(%{"call_id" => call_id, "output" => output})
+  def function_call_output(%{"item" => item}, tool_name) when is_map(item) do
+    function_call_output(item, tool_name)
+  end
+
+  def function_call_output(%{"call_id" => call_id, "output" => output}, tool_name)
       when is_binary(call_id) and is_binary(output) do
     with {:ok, decoded} <- decode_tool_output(output),
-         status when is_binary(status) <- map_get(decoded, "status"),
-         {:ok, tool_result} <- map_tool_result(status, call_id, map_get(decoded, "answer")) do
+         {:ok, tool_result} <- map_tool_result(tool_name, decoded, call_id, output) do
       {:ok, tool_result}
     else
       _other -> invalid_tool_output("tool output is malformed")
     end
   end
 
-  def function_call_output(_event) do
+  def function_call_output(_event, _tool_name) do
     invalid_tool_output("tool output is malformed")
   end
 
@@ -454,23 +474,30 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
     end
   end
 
-  defp map_tool_result("completed", call_id, answer) do
-    {:ok, tool_result(call_id, "result", cut_answer(text_or_empty(answer)))}
+  defp map_tool_result("play_animation", _decoded, call_id, raw_output) do
+    {:ok, tool_result(call_id, "result", cut_answer(raw_output))}
   end
 
-  defp map_tool_result("failed", call_id, answer) do
-    {:ok, tool_result(call_id, "error", cut_answer(text_or_empty(answer)))}
-  end
+  defp map_tool_result(_tool_name, decoded, call_id, raw_output) do
+    answer = map_get(decoded, "answer")
 
-  defp map_tool_result("deferred", call_id, _answer) do
-    {:ok, tool_result(call_id, "result", "The answer is not ready yet; it will come later.")}
-  end
+    case map_get(decoded, "status") do
+      "completed" ->
+        {:ok, tool_result(call_id, "result", cut_answer(text_or_empty(answer)))}
 
-  defp map_tool_result("cancelled", call_id, _answer) do
-    {:ok, tool_result(call_id, "error", "The tool call was cancelled.")}
-  end
+      "failed" ->
+        {:ok, tool_result(call_id, "error", cut_answer(text_or_empty(answer)))}
 
-  defp map_tool_result(_status, _call_id, _answer), do: :error
+      "deferred" ->
+        {:ok, tool_result(call_id, "result", "The answer is not ready yet; it will come later.")}
+
+      "cancelled" ->
+        {:ok, tool_result(call_id, "error", "The tool call was cancelled.")}
+
+      _other ->
+        {:ok, tool_result(call_id, "result", cut_answer(raw_output))}
+    end
+  end
 
   defp tool_result(call_id, field, value) do
     %{"type" => "tool_result", "call_id" => call_id, field => value}
@@ -598,9 +625,27 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
     }
   end
 
+  defp validate_session_format(session) do
+    audio = map_get(session, "audio")
+
+    formats = [
+      map_get(map_get(audio, "input"), "format"),
+      map_get(map_get(audio, "output"), "format")
+    ]
+
+    if Enum.all?(formats, &supported_format?/1) do
+      :ok
+    else
+      {:error, error_event("unsupported_audio_format", "only 24 kHz PCM16 audio is supported")}
+    end
+  end
+
   defp supported_format?(nil), do: true
   defp supported_format?(%{"type" => "audio/pcm", "rate" => 24_000}), do: true
   defp supported_format?(_format), do: false
+
+  defp map_or_empty(value) when is_map(value), do: value
+  defp map_or_empty(_value), do: %{}
 
   defp session_instructions(session) do
     case map_get(session, "instructions") do

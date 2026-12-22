@@ -398,6 +398,55 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
     end
   end
 
+  describe "validate_session_update/1" do
+    test "rejects a non-map session with invalid_session_update" do
+      assert {:error, error} = Translate.validate_session_update(%{"session" => "not a map"})
+      assert error["type"] == "error"
+      assert error["error"]["code"] == "invalid_session_update"
+    end
+
+    test "accepts PCM16 formats" do
+      format = %{"type" => "audio/pcm", "rate" => 24_000}
+
+      assert :ok =
+               Translate.validate_session_update(%{
+                 "session" => %{
+                   "audio" => %{
+                     "input" => %{"format" => format},
+                     "output" => %{"format" => format}
+                   }
+                 }
+               })
+    end
+  end
+
+  describe "pcm16_session_update/1" do
+    test "normalizes formats and keeps other session fields" do
+      event = %{
+        "type" => "session.update",
+        "session" => %{
+          "instructions" => "Hello",
+          "tools" => [],
+          "audio" => %{
+            "input" => %{"format" => %{"type" => "audio/pcmu"}},
+            "output" => %{
+              "format" => %{"type" => "audio/pcmu"},
+              "voice" => "Emma"
+            }
+          }
+        }
+      }
+
+      updated = Translate.pcm16_session_update(event)
+      format = %{"type" => "audio/pcm", "rate" => 24_000}
+
+      assert updated["session"]["instructions"] == "Hello"
+      assert updated["session"]["audio"]["input"]["format"] == format
+      assert updated["session"]["audio"]["output"]["format"] == format
+      assert updated["session"]["audio"]["output"]["voice"] == "Emma"
+    end
+  end
+
   describe "function_call_output/1" do
     test "maps a completed output from the full conversation.item.create event" do
       assert Translate.function_call_output(output_event("completed", "42")) ==
@@ -446,8 +495,36 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
       assert error["error"]["code"] == "invalid_tool_output"
     end
 
-    test "returns invalid_tool_output for an unknown status" do
-      assert {:error, error} = Translate.function_call_output(output_event("weird", "x"))
+    test "forwards the raw output as result for an unknown status" do
+      raw = JSON.encode!(%{"status" => "weird", "answer" => "x"})
+
+      assert Translate.function_call_output(output_event("weird", "x")) ==
+               {:ok, %{"type" => "tool_result", "call_id" => "call_1", "result" => raw}}
+    end
+
+    test "forwards play_animation outputs as raw results for every animation status" do
+      for status <- ["started", "busy", "unavailable", "cancelled"] do
+        raw = JSON.encode!(%{"status" => status, "effect" => "confetti"})
+
+        item = %{
+          "type" => "function_call_output",
+          "call_id" => "call_1",
+          "output" => raw
+        }
+
+        assert Translate.function_call_output(item, "play_animation") ==
+                 {:ok, %{"type" => "tool_result", "call_id" => "call_1", "result" => raw}}
+      end
+    end
+
+    test "keeps malformed output JSON invalid for play_animation" do
+      item = %{
+        "type" => "function_call_output",
+        "call_id" => "call_1",
+        "output" => "not json"
+      }
+
+      assert {:error, error} = Translate.function_call_output(item, "play_animation")
       assert error["error"]["code"] == "invalid_tool_output"
     end
 

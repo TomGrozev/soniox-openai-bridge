@@ -172,6 +172,41 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.updated"}}}, 2_000
   end
 
+  test "a non-map session.update is rejected and the call stays alive" do
+    enable_realtime()
+    _fake = start_fake_omnio()
+    client = connect_client()
+
+    assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.created"}}}, 2_000
+    assert_receive {:fake_omnio_websocket_connected, omnio}, 2_000
+
+    assert :ok =
+             RealtimeClient.send_event(client, %{
+               "type" => "session.update",
+               "session" => "not a map"
+             })
+
+    assert_receive {:realtime_client, ^client, {:text, %{"type" => "error"} = error}}, 2_000
+    assert error["error"]["code"] == "invalid_session_update"
+    refute_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], _create}, 200
+
+    session = %{
+      "instructions" => "Hello",
+      "tools" => [],
+      "audio" => %{"output" => %{"voice" => "Emma"}}
+    }
+
+    assert :ok =
+             RealtimeClient.send_event(client, %{"type" => "session.update", "session" => session})
+
+    assert_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], create_json}, 2_000
+    assert JSON.decode!(create_json)["type"] == "create"
+
+    send(omnio, {:fake_send, %{"type" => "interaction_ready"}})
+    assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.updated"}}}, 2_000
+    refute_receive {:realtime_client, ^client, {:close, _, _}}, 150
+  end
+
   test "a second session.update returns a non-fatal error and the call continues" do
     enable_realtime()
     _fake = start_fake_omnio()
@@ -341,10 +376,88 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
 
     assert start["metadata"]["call_id"]
     assert start["metadata"]["call_id"] == ending["metadata"]["call_id"]
+    assert start["metadata"]["endpoint"] == "/v1/realtime"
     assert start["metadata"]["model"] == "realtime-model"
     assert start["metadata"]["voice"] == "Emma"
+    assert ending["metadata"]["endpoint"] == "/v1/realtime"
     assert ending["metadata"]["reason"] == "omnio_error"
     assert is_integer(ending["metadata"]["duration_ms"])
+    assert ending["metadata"]["input_audio_seconds"] == 0.0
+    assert ending["metadata"]["output_audio_seconds"] == 0.0
+    assert ending["metadata"]["tool_count"] == 0
+  end
+
+  test "call end log carries audio seconds and tool call count" do
+    enable_realtime()
+    path = attach_log_file()
+    _fake = start_fake_omnio()
+    client = connect_client()
+    omnio = await_ready(client)
+
+    input_pcm = :binary.copy(<<1, 2>>, 480)
+
+    assert :ok =
+             RealtimeClient.send_event(client, %{
+               "type" => "input_audio_buffer.append",
+               "audio" => Base.encode64(input_pcm)
+             })
+
+    assert_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :binary], ^input_pcm}, 2_000
+
+    output_audio = :binary.copy(<<3, 4>>, 1_200)
+    send(omnio, {:fake_send, %{"type" => "agent_output_start", "output_index" => 0}})
+    assert_receive {:realtime_client, ^client, {:text, %{"type" => "response.created"}}}, 2_000
+
+    assert_receive {:realtime_client, ^client,
+                    {:text, %{"type" => "response.output_item.added"}}},
+                   2_000
+
+    send(
+      omnio,
+      {:fake_send,
+       %{
+         "type" => "agent_output_audio",
+         "output_index" => 0,
+         "audio" => Base.encode64(output_audio)
+       }}
+    )
+
+    assert_receive {:realtime_client, ^client,
+                    {:text, %{"type" => "response.output_audio.delta"}}},
+                   2_000
+
+    send(
+      omnio,
+      {:fake_send,
+       %{
+         "type" => "tool_call",
+         "call_id" => "call_usage",
+         "name" => "generate_chat_completion",
+         "arguments" => ~s({"prompt":"hi"})
+       }}
+    )
+
+    for type <- [
+          "response.created",
+          "response.output_item.added",
+          "response.function_call_arguments.delta",
+          "response.function_call_arguments.done",
+          "response.output_item.done"
+        ] do
+      assert_receive {:realtime_client, ^client, {:text, %{"type" => ^type}}}, 2_000
+    end
+
+    send(omnio, {:fake_send, %{"type" => "error"}})
+    assert_single_error_and_close(client)
+
+    Logger.flush()
+    entries = parse_log(File.read!(path))
+    ending = Enum.find(entries, &(&1["message"] == "call ended"))
+
+    assert ending["metadata"]["endpoint"] == "/v1/realtime"
+    assert ending["metadata"]["input_audio_seconds"] == 0.02
+    assert ending["metadata"]["output_audio_seconds"] == 0.05
+    assert ending["metadata"]["tool_count"] == 1
   end
 
   test "without an Omnio key realtime is refused while healthz and speech answer" do

@@ -32,8 +32,6 @@ defmodule SonioxOpenaiBridge.RealtimeLiveTest do
       assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.updated"}}},
                      10_000
 
-      # #22 ignores response.cancel until the interruption ticket adds it; sending it
-      # here still exercises a live client stop request before closing the call.
       assert :ok = RealtimeClient.send_event(client, %{"type" => "response.cancel"})
       :ok = RealtimeClient.close(client)
     end
