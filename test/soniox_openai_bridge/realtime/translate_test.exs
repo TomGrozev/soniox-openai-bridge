@@ -3,6 +3,19 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
 
   alias SonioxOpenaiBridge.Realtime.Translate
 
+  @cut_note "\n\n[answer cut: exceeded 65,536 bytes]"
+
+  defp output_event(status, answer) do
+    %{
+      "type" => "conversation.item.create",
+      "item" => %{
+        "type" => "function_call_output",
+        "call_id" => "call_1",
+        "output" => JSON.encode!(%{"status" => status, "answer" => answer})
+      }
+    }
+  end
+
   describe "append_audio/1" do
     test "decodes base64 audio into even frames under 65,536 bytes" do
       pcm = for(n <- 1..100_000, do: rem(n, 256)) |> :erlang.list_to_binary()
@@ -382,6 +395,270 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
                "played_s" => 3,
                "done" => true
              }
+    end
+  end
+
+  describe "function_call_output/1" do
+    test "maps a completed output from the full conversation.item.create event" do
+      assert Translate.function_call_output(output_event("completed", "42")) ==
+               {:ok, %{"type" => "tool_result", "call_id" => "call_1", "result" => "42"}}
+    end
+
+    test "accepts the item map directly for a failed output" do
+      item = output_event("failed", "boom")["item"]
+
+      assert Translate.function_call_output(item) ==
+               {:ok, %{"type" => "tool_result", "call_id" => "call_1", "error" => "boom"}}
+    end
+
+    test "maps deferred to the fixed pending answer" do
+      assert Translate.function_call_output(output_event("deferred", "ignored")) ==
+               {:ok,
+                %{
+                  "type" => "tool_result",
+                  "call_id" => "call_1",
+                  "result" => "The answer is not ready yet; it will come later."
+                }}
+    end
+
+    test "maps cancelled to the fixed cancelled error" do
+      assert Translate.function_call_output(output_event("cancelled", "ignored")) ==
+               {:ok,
+                %{
+                  "type" => "tool_result",
+                  "call_id" => "call_1",
+                  "error" => "The tool call was cancelled."
+                }}
+    end
+
+    test "returns invalid_tool_output for malformed output JSON" do
+      event = %{
+        "type" => "conversation.item.create",
+        "item" => %{
+          "type" => "function_call_output",
+          "call_id" => "call_1",
+          "output" => "not json"
+        }
+      }
+
+      assert {:error, error} = Translate.function_call_output(event)
+      assert error["type"] == "error"
+      assert error["error"]["code"] == "invalid_tool_output"
+    end
+
+    test "returns invalid_tool_output for an unknown status" do
+      assert {:error, error} = Translate.function_call_output(output_event("weird", "x"))
+      assert error["error"]["code"] == "invalid_tool_output"
+    end
+
+    test "returns invalid_tool_output when call_id is missing or not a string" do
+      item = %{
+        "type" => "function_call_output",
+        "output" => JSON.encode!(%{"status" => "completed", "answer" => "x"})
+      }
+
+      assert {:error, error} = Translate.function_call_output(item)
+      assert error["error"]["code"] == "invalid_tool_output"
+
+      item = Map.put(item, "call_id", 123)
+      assert {:error, error} = Translate.function_call_output(item)
+      assert error["error"]["code"] == "invalid_tool_output"
+    end
+
+    test "returns invalid_tool_output when output is not a JSON object string" do
+      item = %{"type" => "function_call_output", "call_id" => "call_1", "output" => "[]"}
+      assert {:error, error} = Translate.function_call_output(item)
+      assert error["error"]["code"] == "invalid_tool_output"
+
+      item = Map.put(item, "output", 42)
+      assert {:error, error} = Translate.function_call_output(item)
+      assert error["error"]["code"] == "invalid_tool_output"
+    end
+
+    test "leaves answers at or under 65,536 bytes unchanged" do
+      answer = String.duplicate("a", 65_536)
+
+      assert {:ok, %{"result" => result}} =
+               Translate.function_call_output(output_event("completed", answer))
+
+      assert result == answer
+      assert byte_size(result) == 65_536
+    end
+
+    test "cuts a 70 KB multibyte answer at a UTF-8 boundary with the note" do
+      answer = String.duplicate("é", 35_000)
+
+      assert {:ok, %{"result" => result}} =
+               Translate.function_call_output(output_event("completed", answer))
+
+      assert byte_size(result) <= 65_536
+      assert String.valid?(result)
+      assert String.ends_with?(result, @cut_note)
+    end
+
+    test "cuts cleanly when a multibyte character straddles the byte limit" do
+      limit = 65_536 - byte_size(@cut_note)
+      answer = String.duplicate("a", limit - 1) <> "€" <> String.duplicate("b", 100)
+
+      assert {:ok, %{"result" => result}} =
+               Translate.function_call_output(output_event("completed", answer))
+
+      assert result == String.duplicate("a", limit - 1) <> @cut_note
+      assert byte_size(result) <= 65_536
+      assert String.valid?(result)
+    end
+
+    test "cuts a 70 KB multibyte answer whose character straddles the cut boundary" do
+      limit = 65_536 - byte_size(@cut_note)
+      answer = String.duplicate("😀", 20_000)
+      assert byte_size(answer) > 70_000
+      assert rem(limit, 4) != 0
+
+      assert {:ok, %{"result" => result}} =
+               Translate.function_call_output(output_event("completed", answer))
+
+      assert byte_size(result) <= 65_536
+      assert String.valid?(result)
+      assert String.ends_with?(result, @cut_note)
+    end
+  end
+
+  describe "tool_call/3" do
+    test "emits response.created, function call item, argument deltas and response.done" do
+      message = %{
+        "type" => "tool_call",
+        "call_id" => "call_1",
+        "name" => "search",
+        "arguments" => "{\"q\":\"hi\"}"
+      }
+
+      assert Translate.tool_call(message, "resp_1", "item_2") == [
+               %{
+                 "type" => "response.created",
+                 "response" => %{
+                   "id" => "resp_1",
+                   "object" => "realtime.response",
+                   "status" => "in_progress",
+                   "output" => []
+                 }
+               },
+               %{
+                 "type" => "response.output_item.added",
+                 "response_id" => "resp_1",
+                 "output_index" => 0,
+                 "item" => %{
+                   "id" => "item_2",
+                   "object" => "realtime.item",
+                   "type" => "function_call",
+                   "status" => "in_progress",
+                   "call_id" => "call_1",
+                   "name" => "search",
+                   "arguments" => ""
+                 }
+               },
+               %{
+                 "type" => "response.function_call_arguments.delta",
+                 "response_id" => "resp_1",
+                 "item_id" => "item_2",
+                 "output_index" => 0,
+                 "call_id" => "call_1",
+                 "delta" => "{\"q\":\"hi\"}"
+               },
+               %{
+                 "type" => "response.function_call_arguments.done",
+                 "response_id" => "resp_1",
+                 "item_id" => "item_2",
+                 "output_index" => 0,
+                 "call_id" => "call_1",
+                 "name" => "search",
+                 "arguments" => "{\"q\":\"hi\"}"
+               },
+               %{
+                 "type" => "response.output_item.done",
+                 "response_id" => "resp_1",
+                 "output_index" => 0,
+                 "item" => %{
+                   "id" => "item_2",
+                   "object" => "realtime.item",
+                   "type" => "function_call",
+                   "status" => "completed",
+                   "call_id" => "call_1",
+                   "name" => "search",
+                   "arguments" => "{\"q\":\"hi\"}"
+                 }
+               }
+             ]
+    end
+
+    test "defaults missing or non-string name and arguments to empty strings" do
+      [_, added, delta, done, item_done] =
+        Translate.tool_call(
+          %{"call_id" => "call_1", "name" => :bad, "arguments" => 7},
+          "resp_1",
+          "item_2"
+        )
+
+      assert added["item"]["name"] == ""
+      assert added["item"]["arguments"] == ""
+      assert delta["delta"] == ""
+      assert done["name"] == ""
+      assert done["arguments"] == ""
+      assert item_done["item"]["name"] == ""
+      assert item_done["item"]["arguments"] == ""
+    end
+  end
+
+  describe "tool_call_done/1" do
+    test "emits response.done with status completed" do
+      assert Translate.tool_call_done("resp_1") == [
+               %{
+                 "type" => "response.done",
+                 "response" => %{"id" => "resp_1", "status" => "completed", "output" => []}
+               }
+             ]
+    end
+  end
+
+  describe "tool_cancel/3" do
+    test "emits response.done with status cancelled" do
+      assert Translate.tool_cancel(%{}, "resp_1", "item_2") == [
+               %{
+                 "type" => "response.done",
+                 "response" => %{"id" => "resp_1", "status" => "cancelled", "output" => []}
+               }
+             ]
+    end
+  end
+
+  describe "build_create/2 tool timeout" do
+    test "injects timeout_seconds 600 into the generate_chat_completion function tool" do
+      tool = %{"type" => "function", "name" => "generate_chat_completion", "parameters" => %{}}
+      event = %{"type" => "session.update", "session" => %{"tools" => [tool]}}
+
+      assert {:ok, payload} = Translate.build_create(event)
+      assert payload["tools"] == [Map.put(tool, "timeout_seconds", 600)]
+    end
+
+    test "overrides timeout_seconds when tool_timeout_s is given" do
+      tool = %{"type" => "function", "name" => "generate_chat_completion"}
+      event = %{"type" => "session.update", "session" => %{"tools" => [tool]}}
+
+      assert {:ok, payload} = Translate.build_create(event, tool_timeout_s: 5)
+      assert payload["tools"] == [Map.put(tool, "timeout_seconds", 5)]
+    end
+
+    test "passes other tools through unchanged and preserves order" do
+      other = %{"type" => "function", "name" => "other_tool", "parameters" => %{}}
+      chat = %{"type" => "function", "name" => "generate_chat_completion"}
+      non_function = %{"type" => "custom", "name" => "generate_chat_completion"}
+
+      event = %{
+        "type" => "session.update",
+        "session" => %{"tools" => [other, chat, non_function]}
+      }
+
+      assert {:ok, payload} = Translate.build_create(event)
+      assert payload["tools"] == [other, Map.put(chat, "timeout_seconds", 600), non_function]
     end
   end
 

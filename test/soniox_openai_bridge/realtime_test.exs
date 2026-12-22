@@ -55,7 +55,16 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     assert create["type"] == "create"
     assert create["model"] == "omnio-v1"
     assert create["instructions"] == "Be concise."
-    assert create["tools"] == session["tools"]
+
+    assert create["tools"] == [
+             %{
+               "type" => "function",
+               "name" => "generate_chat_completion",
+               "parameters" => %{"type" => "object"},
+               "timeout_seconds" => 600
+             }
+           ]
+
     assert create["voice"] == "Emma"
     assert create["opening"] == %{"mode" => "user"}
     assert create["input_audio_format"] == "pcm_s16le"

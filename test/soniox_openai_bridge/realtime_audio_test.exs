@@ -1,20 +1,7 @@
 defmodule SonioxOpenaiBridge.RealtimeAudioTest do
-  use ExUnit.Case, async: false
+  use SonioxOpenaiBridge.RealtimeCase
 
-  alias SonioxOpenaiBridge.{Config, FakeOmnio, RealtimeClient}
-
-  @app :soniox_openai_bridge
-  @call_registry SonioxOpenaiBridge.Realtime.CallRegistry
-
-  setup do
-    original_config = Application.fetch_env!(@app, Config)
-
-    on_exit(fn ->
-      Application.put_env(@app, Config, original_config)
-    end)
-
-    :ok
-  end
+  alias SonioxOpenaiBridge.RealtimeClient
 
   describe "client audio append" do
     test "a 100 KB append reaches Omnio as several even binary frames under 65,536 bytes" do
@@ -367,6 +354,14 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
 
       events = [
         %{"type" => "response.create"},
+        %{
+          "type" => "response.create",
+          "response" => %{
+            "metadata" => %{"status" => "working"},
+            "tools" => [],
+            "tool_choice" => "none"
+          }
+        },
         %{"type" => "input_audio_buffer.commit"},
         %{"type" => "input_audio_buffer.clear"},
         %{
@@ -479,121 +474,6 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       assert error["error"]["code"] in ["omnio_send_failed", "omnio_closed"]
       assert_receive {:realtime_client, ^client, {:close, 1000, _reason}}, 2_000
       refute_receive {:realtime_client, ^client, {:text, _another}}, 200
-    end
-  end
-
-  defp start_call do
-    enable_realtime()
-    _fake = start_fake_omnio()
-    client = connect_client()
-
-    assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.created"}}}, 2_000
-    assert_receive {:fake_omnio_websocket_connected, omnio}, 2_000
-
-    {client, omnio}
-  end
-
-  defp ready_call do
-    {client, omnio} = start_call()
-
-    session = %{
-      "instructions" => "Hello",
-      "tools" => [],
-      "audio" => %{"output" => %{"voice" => "Emma"}}
-    }
-
-    assert :ok =
-             RealtimeClient.send_event(client, %{"type" => "session.update", "session" => session})
-
-    assert_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], create_json}, 2_000
-    assert JSON.decode!(create_json)["type"] == "create"
-
-    send(omnio, {:fake_send, %{"type" => "interaction_ready"}})
-
-    assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.updated"}}}, 2_000
-
-    {client, omnio}
-  end
-
-  defp enable_realtime do
-    config = Application.fetch_env!(@app, Config)
-    Application.put_env(@app, Config, %{config | omnio_api_key: "test-omnio-key"})
-    ensure_call_registry()
-  end
-
-  defp ensure_call_registry do
-    if Process.whereis(@call_registry) == nil do
-      start_supervised!({Registry, keys: :unique, name: @call_registry})
-    end
-  end
-
-  defp start_fake_omnio do
-    fake = FakeOmnio.start(owner: self())
-    on_exit(fn -> FakeOmnio.stop(fake) end)
-    fake
-  end
-
-  defp connect_client do
-    case RealtimeClient.connect() do
-      {:ok, client} ->
-        on_exit(fn -> RealtimeClient.close(client) end)
-        client
-
-      {:error, reason} ->
-        flunk("could not connect client: #{inspect(reason)}")
-    end
-  end
-
-  defp append_event(pcm) do
-    %{"type" => "input_audio_buffer.append", "audio" => Base.encode64(pcm)}
-  end
-
-  defp output_start(output_index) do
-    %{"type" => "agent_output_start", "output_index" => output_index}
-  end
-
-  defp output_audio(output_index, audio) do
-    %{"type" => "agent_output_audio", "output_index" => output_index, "audio" => audio}
-  end
-
-  defp output_end(output_index) do
-    %{"type" => "agent_output_end", "output_index" => output_index}
-  end
-
-  defp recv_client_event(client) do
-    receive do
-      {:realtime_client, ^client, {:text, event}} -> event
-    after
-      2_000 -> flunk("timed out waiting for a client event")
-    end
-  end
-
-  defp recv_client_events(client, count) do
-    Enum.map(1..count, fn _ -> recv_client_event(client) end)
-  end
-
-  defp recv_binary_frame(omnio) do
-    receive do
-      {:fake_omnio_websocket_frame, ^omnio, [opcode: :binary], payload} -> payload
-    after
-      2_000 -> flunk("timed out waiting for an Omnio binary frame")
-    end
-  end
-
-  defp recv_omnio_text(omnio) do
-    receive do
-      {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], payload} -> payload
-    after
-      2_000 -> flunk("timed out waiting for an Omnio text frame")
-    end
-  end
-
-  defp recv_binary_frames_until_total(omnio, target, acc \\ [], total \\ 0) do
-    if total >= target do
-      Enum.reverse(acc)
-    else
-      payload = recv_binary_frame(omnio)
-      recv_binary_frames_until_total(omnio, target, [payload | acc], total + byte_size(payload))
     end
   end
 

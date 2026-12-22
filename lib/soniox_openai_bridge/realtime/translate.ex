@@ -68,10 +68,11 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   @doc """
   Builds Omnio's `create` message from the first `session.update`.
 
-  Tools and instructions pass through unchanged, tool choice is `auto`, opening is
-  `user`, audio is 24 kHz `pcm_s16le` both ways, and the duration cap is applied.
-  An unknown voice uses `:default_voice`. Instructions plus tools over 32,000
-  characters give an error event.
+  Instructions pass through unchanged. A `generate_chat_completion` function tool gets
+  `timeout_seconds` from `:tool_timeout_s` (default 600); other tools pass through
+  unchanged. Tool choice is `auto`, opening is `user`, audio is 24 kHz `pcm_s16le`
+  both ways, and the duration cap is applied. An unknown voice uses `:default_voice`.
+  Instructions plus tools over 32,000 characters give an error event.
   """
   @spec build_create(event(), keyword()) :: {:ok, map()} | {:error, error_event()}
   def build_create(session_update, opts \\ []) do
@@ -138,8 +139,21 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   65,536 bytes are cut at a UTF-8 boundary with a note.
   """
   @spec function_call_output(event()) :: {:ok, map()} | {:error, error_event()}
+  def function_call_output(%{"item" => item}) when is_map(item), do: function_call_output(item)
+
+  def function_call_output(%{"call_id" => call_id, "output" => output})
+      when is_binary(call_id) and is_binary(output) do
+    with {:ok, decoded} <- decode_tool_output(output),
+         status when is_binary(status) <- map_get(decoded, "status"),
+         {:ok, tool_result} <- map_tool_result(status, call_id, map_get(decoded, "answer")) do
+      {:ok, tool_result}
+    else
+      _other -> invalid_tool_output("tool output is malformed")
+    end
+  end
+
   def function_call_output(_event) do
-    raise "not implemented"
+    invalid_tool_output("tool output is malformed")
   end
 
   @doc """
@@ -311,16 +325,77 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   Maps Omnio's `tool_call` message to a function call item for the client.
   """
   @spec tool_call(event(), String.t(), String.t()) :: [event()]
-  def tool_call(_message, _call_id, _item_id) do
-    raise "not implemented"
+  def tool_call(message, resp_id, item_id) do
+    call_id = map_get(message, "call_id")
+    name = text_value(message, "name")
+    arguments = text_value(message, "arguments")
+
+    [
+      %{
+        "type" => "response.created",
+        "response" => %{
+          "id" => resp_id,
+          "object" => "realtime.response",
+          "status" => "in_progress",
+          "output" => []
+        }
+      },
+      %{
+        "type" => "response.output_item.added",
+        "response_id" => resp_id,
+        "output_index" => 0,
+        "item" => function_call_item(item_id, "in_progress", call_id, name, "")
+      },
+      %{
+        "type" => "response.function_call_arguments.delta",
+        "response_id" => resp_id,
+        "item_id" => item_id,
+        "output_index" => 0,
+        "call_id" => call_id,
+        "delta" => arguments
+      },
+      %{
+        "type" => "response.function_call_arguments.done",
+        "response_id" => resp_id,
+        "item_id" => item_id,
+        "output_index" => 0,
+        "call_id" => call_id,
+        "name" => name,
+        "arguments" => arguments
+      },
+      %{
+        "type" => "response.output_item.done",
+        "response_id" => resp_id,
+        "output_index" => 0,
+        "item" => function_call_item(item_id, "completed", call_id, name, arguments)
+      }
+    ]
+  end
+
+  @doc """
+  Emits the terminal `response.done` after the client answers a tool call.
+  """
+  @spec tool_call_done(String.t()) :: [event()]
+  def tool_call_done(resp_id) do
+    [
+      %{
+        "type" => "response.done",
+        "response" => %{"id" => resp_id, "status" => "completed", "output" => []}
+      }
+    ]
   end
 
   @doc """
   Maps Omnio's `tool_cancel` message to `response.done` with status `cancelled`.
   """
   @spec tool_cancel(event(), String.t(), String.t()) :: [event()]
-  def tool_cancel(_message, _resp_id, _item_id) do
-    raise "not implemented"
+  def tool_cancel(_message, resp_id, _item_id) do
+    [
+      %{
+        "type" => "response.done",
+        "response" => %{"id" => resp_id, "status" => "cancelled", "output" => []}
+      }
+    ]
   end
 
   @doc """
@@ -353,6 +428,87 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   end
 
   @max_audio_frame 65_534
+  @max_answer_bytes 65_536
+  @answer_cut_note "\n\n[answer cut: exceeded 65,536 bytes]"
+
+  defp function_call_item(item_id, status, call_id, name, arguments) do
+    %{
+      "id" => item_id,
+      "object" => "realtime.item",
+      "type" => "function_call",
+      "status" => status,
+      "call_id" => call_id,
+      "name" => name,
+      "arguments" => arguments
+    }
+  end
+
+  defp invalid_tool_output(message) do
+    {:error, error_event("invalid_tool_output", message)}
+  end
+
+  defp decode_tool_output(output) do
+    case JSON.decode(output) do
+      {:ok, decoded} when is_map(decoded) -> {:ok, decoded}
+      _other -> :error
+    end
+  end
+
+  defp map_tool_result("completed", call_id, answer) do
+    {:ok, tool_result(call_id, "result", cut_answer(text_or_empty(answer)))}
+  end
+
+  defp map_tool_result("failed", call_id, answer) do
+    {:ok, tool_result(call_id, "error", cut_answer(text_or_empty(answer)))}
+  end
+
+  defp map_tool_result("deferred", call_id, _answer) do
+    {:ok, tool_result(call_id, "result", "The answer is not ready yet; it will come later.")}
+  end
+
+  defp map_tool_result("cancelled", call_id, _answer) do
+    {:ok, tool_result(call_id, "error", "The tool call was cancelled.")}
+  end
+
+  defp map_tool_result(_status, _call_id, _answer), do: :error
+
+  defp tool_result(call_id, field, value) do
+    %{"type" => "tool_result", "call_id" => call_id, field => value}
+  end
+
+  defp cut_answer(answer) when byte_size(answer) <= @max_answer_bytes, do: answer
+
+  defp cut_answer(answer) do
+    limit = @max_answer_bytes - byte_size(@answer_cut_note)
+    utf8_prefix(answer, limit) <> @answer_cut_note
+  end
+
+  defp utf8_prefix(binary, limit) do
+    prefix = binary_part(binary, 0, limit)
+    trim_incomplete_utf8(prefix)
+  end
+
+  defp trim_incomplete_utf8(prefix) do
+    if String.valid?(prefix) do
+      prefix
+    else
+      trim_incomplete_utf8(binary_part(prefix, 0, byte_size(prefix) - 1))
+    end
+  end
+
+  defp inject_tool_timeout(tools, opts) do
+    timeout_s = Keyword.get(opts, :tool_timeout_s, 600)
+    Enum.map(tools, &tool_with_timeout(&1, timeout_s))
+  end
+
+  defp tool_with_timeout(
+         %{"type" => "function", "name" => "generate_chat_completion"} = tool,
+         timeout_s
+       ) do
+    Map.put(tool, "timeout_seconds", timeout_s)
+  end
+
+  defp tool_with_timeout(tool, _timeout_s), do: tool
 
   defp decode_audio(audio) do
     case Base.decode64(audio) do
@@ -485,7 +641,7 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
       "output_audio_format" => "pcm_s16le",
       "output_sample_rate" => 24_000,
       "max_duration_ms" => opts[:max_duration_ms] || 7_200_000,
-      "tools" => tools,
+      "tools" => inject_tool_timeout(tools, opts),
       "tool_choice" => "auto"
     }
   end

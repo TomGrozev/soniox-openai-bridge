@@ -37,6 +37,21 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     defstruct [:item_id, started?: false]
   end
 
+  defmodule ToolCall do
+    @moduledoc false
+
+    @type t :: %__MODULE__{
+            call_id: String.t(),
+            resp_id: String.t(),
+            item_id: String.t(),
+            timer: reference() | nil,
+            token: reference(),
+            started_at: integer()
+          }
+
+    defstruct [:call_id, :resp_id, :item_id, :timer, :token, :started_at]
+  end
+
   defmodule State do
     @moduledoc false
 
@@ -52,13 +67,6 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
             final_position_ms: number() | nil
           }
 
-    @type tool_call :: %{
-            call_id: String.t(),
-            resp_id: String.t(),
-            item_id: String.t(),
-            timer: reference() | nil
-          }
-
     @type t :: %__MODULE__{
             call_id: String.t(),
             model: String.t() | nil,
@@ -71,7 +79,9 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
             outputs: %{optional(non_neg_integer()) => output()},
             active_output: non_neg_integer() | nil,
             user_utterance: SonioxOpenaiBridge.Realtime.Handler.Utterance.t() | nil,
-            tool_calls: %{optional(String.t()) => tool_call()},
+            tool_calls: %{
+              optional(String.t()) => SonioxOpenaiBridge.Realtime.Handler.ToolCall.t()
+            },
             next_id: pos_integer(),
             client_queue: [{:text | :binary, binary()}],
             queued_client_bytes: non_neg_integer(),
@@ -208,6 +218,9 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
       {:ok, %{"type" => "conversation.item.truncate"} = event} ->
         handle_client_truncate(event, state)
 
+      {:ok, %{"type" => "conversation.item.create"} = event} ->
+        handle_client_item_create(event, state)
+
       {:ok, %{"type" => "response.cancel"}} ->
         handle_client_cancel(state)
 
@@ -252,6 +265,16 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   end
 
   def handle_info({:position_tick, _stale_token, _output_index}, state), do: {:ok, state}
+
+  def handle_info({:tool_timeout, call_id, token}, state) do
+    case Map.fetch(state.tool_calls, call_id) do
+      {:ok, %ToolCall{token: ^token} = tool_call} ->
+        cancel_tool_call(state, tool_call)
+
+      _other ->
+        {:ok, state}
+    end
+  end
 
   def handle_info(:max_call_duration, state) do
     fail_call(
@@ -428,7 +451,8 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
 
     opts = [
       default_voice: state.config.omnio_voice,
-      max_duration_ms: max_call_duration_ms()
+      max_duration_ms: max_call_duration_ms(),
+      tool_timeout_s: state.config.omnio_tool_timeout_s
     ]
 
     case Translate.build_create(session_event, opts) do
@@ -486,7 +510,8 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
   defp build_and_send_create(event, state) do
     opts = [
       default_voice: state.config.omnio_voice,
-      max_duration_ms: max_call_duration_ms()
+      max_duration_ms: max_call_duration_ms(),
+      tool_timeout_s: state.config.omnio_tool_timeout_s
     ]
 
     case Translate.build_create(event, opts) do
@@ -793,9 +818,130 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
     end
   end
 
+  defp handle_omnio_message("tool_call", message, state) do
+    with call_id when is_binary(call_id) <- Map.get(message, "call_id"),
+         name when is_binary(name) <- Map.get(message, "name"),
+         false <- Map.has_key?(state.tool_calls, call_id) do
+      {resp_id, state} = allocate_id(state, "resp")
+      {item_id, state} = allocate_id(state, "item")
+      token = make_ref()
+
+      timer =
+        Process.send_after(
+          self(),
+          {:tool_timeout, call_id, token},
+          state.config.omnio_tool_timeout_s * 1000
+        )
+
+      tool_call = %ToolCall{
+        call_id: call_id,
+        resp_id: resp_id,
+        item_id: item_id,
+        timer: timer,
+        token: token,
+        started_at: System.monotonic_time()
+      }
+
+      state = %{state | tool_calls: Map.put(state.tool_calls, call_id, tool_call)}
+
+      Logger.debug("tool call started",
+        call_id: state.call_id,
+        event: "tool_call"
+      )
+
+      push_events(state, Translate.tool_call(message, resp_id, item_id))
+    else
+      _other ->
+        Logger.debug("ignoring Omnio tool call", call_id: state.call_id, event: "tool_call")
+        {:ok, state}
+    end
+  end
+
+  defp handle_omnio_message("tool_cancel", %{"call_id" => call_id}, state)
+       when is_binary(call_id) do
+    case Map.fetch(state.tool_calls, call_id) do
+      {:ok, tool_call} ->
+        cancel_tool_call(state, tool_call)
+
+      :error ->
+        Logger.debug("ignoring Omnio tool cancel",
+          call_id: state.call_id,
+          event: "tool_cancel"
+        )
+
+        {:ok, state}
+    end
+  end
+
+  defp handle_omnio_message("tool_cancel", _message, state) do
+    Logger.debug("ignoring Omnio tool cancel", call_id: state.call_id, event: "tool_cancel")
+    {:ok, state}
+  end
+
   defp handle_omnio_message(type, _message, state) do
     Logger.debug("ignoring Omnio message", call_id: state.call_id, event: type)
     {:ok, state}
+  end
+
+  defp handle_client_item_create(%{"item" => %{"type" => "function_call_output"}} = event, state) do
+    handle_function_call_output(event, state)
+  end
+
+  defp handle_client_item_create(event, state) do
+    Logger.debug("ignoring client event",
+      call_id: state.call_id,
+      event: event["type"]
+    )
+
+    {:ok, state}
+  end
+
+  defp handle_function_call_output(event, state) do
+    case Translate.function_call_output(event) do
+      {:ok, %{"call_id" => call_id} = tool_result} ->
+        case Map.fetch(state.tool_calls, call_id) do
+          {:ok, tool_call} ->
+            state = finish_tool_call(state, tool_call)
+            send_tool_result(tool_result, tool_call, state)
+
+          :error ->
+            Logger.debug("ignoring tool output for unknown call",
+              call_id: state.call_id,
+              event: "tool_output"
+            )
+
+            {:ok, state}
+        end
+
+      {:error, error} ->
+        push_client(state, [error])
+    end
+  end
+
+  defp send_tool_result(tool_result, tool_call, state) do
+    case send_omnio(state, tool_result) do
+      {:ok, state} ->
+        push_events(state, Translate.tool_call_done(tool_call.resp_id))
+
+      {:error, _reason, state} ->
+        fail_call(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not send tool result to Omnio")
+        )
+    end
+  end
+
+  defp cancel_tool_call(state, %ToolCall{} = tool_call) do
+    state = finish_tool_call(state, tool_call)
+    push_events(state, Translate.tool_cancel(%{}, tool_call.resp_id, tool_call.item_id))
+  end
+
+  defp finish_tool_call(state, %ToolCall{} = tool_call) do
+    cancel_timer(tool_call.timer)
+    duration = System.monotonic_time() - tool_call.started_at
+    Telemetry.tool_call_finished(duration)
+    %{state | tool_calls: Map.delete(state.tool_calls, tool_call.call_id)}
   end
 
   defp handle_output_end(output_index, %{final_position_sent?: true}, state, events) do
@@ -1108,6 +1254,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
 
     Enum.each(state.tool_calls, fn {_call_id, tool_call} ->
       cancel_timer(tool_call.timer)
+      Telemetry.tool_call_finished(System.monotonic_time() - tool_call.started_at)
     end)
 
     close_omnio(state)
@@ -1126,6 +1273,7 @@ defmodule SonioxOpenaiBridge.Realtime.Handler do
         max_call_timer: nil,
         position_timer: nil,
         position_token: nil,
+        tool_calls: %{},
         client_queue: [],
         queued_client_bytes: 0,
         flush_timer: nil,
