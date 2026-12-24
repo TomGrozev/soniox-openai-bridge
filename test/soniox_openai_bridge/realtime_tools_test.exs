@@ -279,6 +279,7 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
     refute_receive {:telemetry, _, _, _}, 150
   end
 
+  @spec handle_tool_telemetry([atom()], map(), map(), pid()) :: term()
   def handle_tool_telemetry(event, measurements, metadata, test_pid) do
     send(test_pid, {:telemetry, event, measurements, metadata})
   end

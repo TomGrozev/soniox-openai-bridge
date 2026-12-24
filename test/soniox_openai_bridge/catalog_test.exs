@@ -109,6 +109,7 @@ defmodule SonioxOpenaiBridge.CatalogTest do
     assert Application.fetch_env!(:soniox_openai_bridge, :stt_base_url) == eu_stt
   end
 
+  @spec handle_event([atom()], map(), map(), pid()) :: term()
   def handle_event(event, measurements, metadata, pid) do
     send(pid, {:telemetry_event, event, measurements, metadata})
   end

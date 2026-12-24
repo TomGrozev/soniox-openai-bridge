@@ -186,6 +186,7 @@ defmodule SonioxOpenaiBridge.TelemetryTest do
     end
   end
 
+  @spec handle_event([atom()], map(), map(), pid()) :: term()
   def handle_event(event, measurements, metadata, pid) do
     send(pid, {:telemetry_event, event, measurements, metadata})
   end

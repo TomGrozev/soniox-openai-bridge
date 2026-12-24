@@ -42,6 +42,7 @@ defmodule SonioxOpenaiBridge.RealtimeClient do
   end
 
   @doc false
+  @spec start_link({pid(), non_neg_integer(), String.t()}) :: GenServer.on_start()
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
   @spec send_event(pid(), map()) :: :ok | {:error, term()}

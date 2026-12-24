@@ -3,8 +3,10 @@ defmodule SonioxOpenaiBridge.LogFormatterTest.CrashServer do
 
   use GenServer
 
+  @spec init(String.t()) :: {:ok, %{secret: String.t()}}
   def init(secret), do: {:ok, %{secret: secret}}
 
+  @spec handle_call({:boom, String.t()}, GenServer.from(), map()) :: no_return()
   def handle_call({:boom, secret}, _from, _state) do
     raise ArgumentError, "exception #{secret}"
   end

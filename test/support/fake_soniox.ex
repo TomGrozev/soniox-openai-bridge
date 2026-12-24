@@ -128,6 +128,7 @@ defmodule SonioxOpenaiBridge.FakeSoniox do
 
     @app :soniox_openai_bridge
 
+    @spec start_link(keyword()) :: GenServer.on_start()
     def start_link(opts) do
       GenServer.start_link(__MODULE__, opts)
     end

@@ -13,7 +13,10 @@ defmodule SonioxOpenaiBridge.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      aliases: aliases()
+      aliases: aliases(),
+      # LOW advisory: Plug.Upload temp files are readable by local users.
+      # The bridge never uses Plug.Upload, and 1.20.6 is the latest cached version.
+      hex: [ignore_advisories: ["EEF-CVE-2026-155471"]]
     ]
   end
 
@@ -48,6 +51,8 @@ defmodule SonioxOpenaiBridge.MixProject do
       "test.setup": &setup_test_env/1,
       test: ["test.setup", "test"],
       precommit: [
+        "hex.audit",
+        "deps.audit",
         "compile --warnings-as-errors",
         "deps.unlock --unused",
         "format --check-formatted",

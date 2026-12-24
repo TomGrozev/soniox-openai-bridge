@@ -415,6 +415,7 @@ defmodule SonioxOpenaiBridge.TranscriptionTest do
     assert entry["metadata"]["duration_ms"] >= 0
   end
 
+  @spec handle_event([atom()], map(), map(), pid()) :: term()
   def handle_event(event, measurements, metadata, pid) do
     send(pid, {:telemetry_event, event, measurements, metadata})
   end

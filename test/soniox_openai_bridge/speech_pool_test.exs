@@ -2,8 +2,10 @@ defmodule SonioxOpenaiBridge.SpeechPoolTest.FakeTts do
   @moduledoc false
   use GenServer
 
+  @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
+  @spec state(pid()) :: map()
   def state(pid), do: GenServer.call(pid, :state)
 
   @impl true
