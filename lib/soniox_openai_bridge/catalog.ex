@@ -18,6 +18,23 @@ defmodule SonioxOpenaiBridge.Catalog do
   def fetch do
     base_url = Application.fetch_env!(@app, :stt_base_url)
     key = {__MODULE__, base_url}
+
+    case cached(key) do
+      {:ok, catalog} -> {:ok, catalog}
+      :miss -> fetch_and_cache(key, base_url)
+    end
+  end
+
+  defp fetch_and_cache(key, base_url) do
+    :global.trans({{__MODULE__, base_url}, self()}, fn ->
+      case cached(key) do
+        {:ok, catalog} -> {:ok, catalog}
+        :miss -> fetch_and_store(key, base_url)
+      end
+    end)
+  end
+
+  defp cached(key) do
     now = System.monotonic_time(:millisecond)
 
     case :persistent_term.get(key, nil) do
@@ -26,23 +43,8 @@ defmodule SonioxOpenaiBridge.Catalog do
         {:ok, %{models: models, voices: voices}}
 
       _ ->
-        fetch_and_cache(key, base_url)
+        :miss
     end
-  end
-
-  defp fetch_and_cache(key, base_url) do
-    :global.trans({{__MODULE__, base_url}, self()}, fn ->
-      now = System.monotonic_time(:millisecond)
-
-      case :persistent_term.get(key, nil) do
-        %{fetched_at: fetched_at, models: [_ | _] = models, voices: voices}
-        when now - fetched_at < @ttl_ms ->
-          {:ok, %{models: models, voices: voices}}
-
-        _ ->
-          fetch_and_store(key, base_url)
-      end
-    end)
   end
 
   defp fetch_and_store(key, base_url) do

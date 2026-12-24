@@ -14,6 +14,31 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
   @async_timeout_ms 120_000
   @poll_interval_ms 500
 
+  defmodule Endpoint do
+    @moduledoc false
+    defstruct [:base_url, :headers]
+  end
+
+  defmodule Clip do
+    @moduledoc false
+    defstruct [:audio, :model, :language]
+  end
+
+  defmodule State do
+    @moduledoc false
+    defstruct [
+      :conn,
+      :ref,
+      :transport,
+      :socket,
+      :deadline,
+      websocket: nil,
+      status: nil,
+      headers: nil,
+      finals: []
+    ]
+  end
+
   @doc """
   Transcribes an audio clip, choosing the realtime WebSocket API for realtime
   models and the async file API for models whose name contains "async".
@@ -25,104 +50,99 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
     config = Application.fetch_env!(:soniox_openai_bridge, Config)
     base_url = Application.fetch_env!(:soniox_openai_bridge, :stt_base_url)
 
+    endpoint = %Endpoint{
+      base_url: String.trim_trailing(base_url, "/"),
+      headers: [{"authorization", "Bearer " <> config.api_key}]
+    }
+
+    clip = %Clip{audio: audio, model: model, language: language}
+
     if String.contains?(model, "async") do
-      transcribe_async(audio, model, language, config.api_key, base_url)
+      transcribe_async(clip, endpoint)
     else
-      transcribe_realtime(audio, model, language, config.api_key, base_url)
+      transcribe_realtime(clip, endpoint)
     end
   end
 
-  defp transcribe_async(audio, model, language, api_key, base_url) do
-    base_url = String.trim_trailing(base_url, "/")
-    headers = [{"authorization", "Bearer " <> api_key}]
+  defp transcribe_async(%Clip{audio: audio} = clip, endpoint) do
+    with {:ok, file_id} <- upload_file(endpoint, audio) do
+      transcribe_uploaded_file(clip, endpoint, file_id)
+    end
+  end
 
-    case upload_file(base_url, headers, audio) do
-      {:ok, file_id} ->
-        case create_transcription(base_url, headers, model, language, file_id) do
-          {:ok, transcription_id} ->
-            try do
-              poll_and_fetch(base_url, headers, transcription_id)
-            after
-              cleanup(base_url, headers, transcription_id, file_id)
-            end
-
-          {:error, _reason} = error ->
-            cleanup(base_url, headers, nil, file_id)
-            error
+  defp transcribe_uploaded_file(%Clip{} = clip, endpoint, file_id) do
+    case create_transcription(endpoint, clip, file_id) do
+      {:ok, transcription_id} ->
+        try do
+          poll_and_fetch(endpoint, transcription_id)
+        after
+          cleanup(endpoint, transcription_id, file_id)
         end
 
       {:error, _reason} = error ->
+        cleanup(endpoint, nil, file_id)
         error
     end
   end
 
-  defp upload_file(base_url, headers, audio) do
+  defp upload_file(endpoint, audio) do
     options = [
       method: :post,
-      url: request_url(base_url, "/v1/files"),
-      headers: headers,
+      url: endpoint.base_url <> "/v1/files",
+      headers: endpoint.headers,
       form_multipart: [
         file: {audio, filename: "clip", content_type: "application/octet-stream"}
       ],
       receive_timeout: @upload_timeout_ms
     ]
 
-    case request(options, "file upload") do
-      {:ok, %{"id" => id}} when is_binary(id) and id != "" ->
-        {:ok, id}
-
-      {:ok, _payload} ->
-        {:error, {502, "Soniox file upload returned no id"}}
-
-      {:error, _reason} = error ->
-        error
-    end
+    request_id(options, "file upload", "Soniox file upload returned no id")
   end
 
-  defp create_transcription(base_url, headers, model, language, file_id) do
-    payload = %{"model" => model, "file_id" => file_id}
-
+  defp create_transcription(endpoint, %Clip{model: model, language: language}, file_id) do
     payload =
-      case language_hints(language) do
-        [] -> payload
-        hints -> Map.put(payload, "language_hints", hints)
-      end
+      %{"model" => model, "file_id" => file_id}
+      |> put_language_hints(language)
 
     options = [
       method: :post,
-      url: request_url(base_url, "/v1/transcriptions"),
-      headers: headers,
+      url: endpoint.base_url <> "/v1/transcriptions",
+      headers: endpoint.headers,
       json: payload,
       receive_timeout: @create_timeout_ms
     ]
 
-    case request(options, "transcription create") do
+    request_id(options, "transcription create", "Soniox transcription create returned no id")
+  end
+
+  defp request_id(options, what, missing_id_message) do
+    case request(options, what) do
       {:ok, %{"id" => id}} when is_binary(id) and id != "" ->
         {:ok, id}
 
       {:ok, _payload} ->
-        {:error, {502, "Soniox transcription create returned no id"}}
+        {:error, {502, missing_id_message}}
 
       {:error, _reason} = error ->
         error
     end
   end
 
-  defp poll_and_fetch(base_url, headers, transcription_id) do
-    url = request_url(base_url, "/v1/transcriptions/" <> transcription_id)
+  defp poll_and_fetch(endpoint, transcription_id) do
+    url = endpoint.base_url <> "/v1/transcriptions/" <> transcription_id
     deadline = now() + @async_timeout_ms
 
-    case poll_transcription(url, headers, deadline) do
-      :ok -> fetch_transcript(url <> "/transcript", headers)
+    case poll_transcription(endpoint, url, deadline) do
+      :ok -> fetch_transcript(endpoint, url <> "/transcript")
       {:error, _reason} = error -> error
     end
   end
 
-  defp poll_transcription(url, headers, deadline) do
+  defp poll_transcription(endpoint, url, deadline) do
     options = [
       method: :get,
       url: url,
-      headers: headers,
+      headers: endpoint.headers,
       receive_timeout: @poll_timeout_ms
     ]
 
@@ -131,29 +151,37 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
         :ok
 
       {:ok, %{"status" => status} = payload} when status in ["error", "failed"] ->
-        case error_detail(payload) do
-          "" -> {:error, {502, "Soniox transcription failed"}}
-          detail -> {:error, {502, "Soniox transcription failed: " <> detail}}
-        end
+        transcription_failure(payload)
 
       {:ok, _payload} ->
-        if now() >= deadline do
-          {:error, {504, "Soniox transcription timed out"}}
-        else
-          Process.sleep(@poll_interval_ms)
-          poll_transcription(url, headers, deadline)
-        end
+        poll_again(endpoint, url, deadline)
 
       {:error, _reason} = error ->
         error
     end
   end
 
-  defp fetch_transcript(url, headers) do
+  defp transcription_failure(payload) do
+    case error_detail(payload) do
+      "" -> {:error, {502, "Soniox transcription failed"}}
+      detail -> {:error, {502, "Soniox transcription failed: " <> detail}}
+    end
+  end
+
+  defp poll_again(endpoint, url, deadline) do
+    if now() >= deadline do
+      {:error, {504, "Soniox transcription timed out"}}
+    else
+      Process.sleep(@poll_interval_ms)
+      poll_transcription(endpoint, url, deadline)
+    end
+  end
+
+  defp fetch_transcript(endpoint, url) do
     options = [
       method: :get,
       url: url,
-      headers: headers,
+      headers: endpoint.headers,
       receive_timeout: @transcript_timeout_ms
     ]
 
@@ -169,18 +197,20 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
 
   defp transcript_text(%{"tokens" => tokens}) when is_list(tokens) do
     tokens
-    |> Enum.flat_map(fn
-      %{"text" => text} when is_binary(text) ->
-        if String.trim(text) in @control_tokens, do: [], else: [text]
-
-      _other ->
-        []
-    end)
-    |> Enum.join()
-    |> String.trim()
+    |> Enum.map(&token_text/1)
+    |> Enum.reject(&is_nil/1)
+    |> join_text()
   end
 
   defp transcript_text(_payload), do: ""
+
+  defp token_text(%{"text" => text}) when is_binary(text) do
+    if text != "" and String.trim(text) not in @control_tokens, do: text
+  end
+
+  defp token_text(_token), do: nil
+
+  defp join_text(parts), do: parts |> Enum.join() |> String.trim()
 
   defp strip_control_markers(text) do
     text = String.trim_trailing(text)
@@ -191,20 +221,20 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
     end
   end
 
-  defp cleanup(base_url, headers, transcription_id, file_id) do
+  defp cleanup(endpoint, transcription_id, file_id) do
     if transcription_id do
-      delete(base_url, headers, "/v1/transcriptions/" <> transcription_id)
+      delete(endpoint, "/v1/transcriptions/" <> transcription_id)
     end
 
-    delete(base_url, headers, "/v1/files/" <> file_id)
+    delete(endpoint, "/v1/files/" <> file_id)
     :ok
   end
 
-  defp delete(base_url, headers, path) do
+  defp delete(endpoint, path) do
     Req.request(
       method: :delete,
-      url: request_url(base_url, path),
-      headers: headers,
+      url: endpoint.base_url <> path,
+      headers: endpoint.headers,
       receive_timeout: @cleanup_timeout_ms,
       retry: false,
       finch: [name: SonioxOpenaiBridge.Finch]
@@ -247,23 +277,49 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
 
   defp decode_body(_body), do: %{}
 
-  defp request_url(base_url, path), do: base_url <> path
+  defp transcribe_realtime(%Clip{} = clip, endpoint) do
+    {connect_scheme, ws_scheme, host, port} = realtime_endpoint(endpoint.base_url)
+    connect_options = [protocols: [:http1], transport_opts: [timeout: @timeout_ms]]
 
-  defp transcribe_realtime(audio, model, language, api_key, base_url) do
-    {connect_scheme, ws_scheme, host, port} = realtime_endpoint(base_url)
-
-    case Mint.HTTP.connect(connect_scheme, host, port,
-           protocols: [:http1],
-           transport_opts: [timeout: @timeout_ms]
-         ) do
+    case Mint.HTTP.connect(connect_scheme, host, port, connect_options) do
       {:ok, conn} ->
         try do
-          upgrade_and_exchange(conn, ws_scheme, api_key, audio, model, language)
+          transcribe_over_websocket(conn, ws_scheme, endpoint, clip)
         after
           Mint.HTTP.close(conn)
         end
 
       {:error, _reason} ->
+        {:error, {502, connection_error()}}
+    end
+  end
+
+  defp transcribe_over_websocket(conn, ws_scheme, endpoint, clip) do
+    case upgrade_websocket(conn, ws_scheme, endpoint.headers) do
+      {:ok, state} ->
+        {result, state} = exchange(state, clip)
+        close_frame(state)
+        result
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp upgrade_websocket(conn, ws_scheme, headers) do
+    case Mint.WebSocket.upgrade(ws_scheme, conn, "/transcribe-websocket", headers) do
+      {:ok, conn, ref} ->
+        state = %State{
+          conn: conn,
+          ref: ref,
+          transport: transport_tag(ws_scheme),
+          socket: Mint.HTTP.get_socket(conn),
+          deadline: now() + @timeout_ms
+        }
+
+        await_upgrade(state)
+
+      {:error, _conn, _reason} ->
         {:error, {502, connection_error()}}
     end
   end
@@ -292,94 +348,35 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
   defp default_port(:http), do: 80
   defp default_port(:https), do: 443
 
-  defp upgrade_and_exchange(conn, ws_scheme, api_key, audio, model, language) do
-    headers = [{"authorization", "Bearer " <> api_key}]
-
-    case Mint.WebSocket.upgrade(ws_scheme, conn, "/transcribe-websocket", headers) do
-      {:ok, conn, ref} ->
-        deadline = now() + @timeout_ms
-        transport = transport_tag(ws_scheme)
-        socket = Mint.HTTP.get_socket(conn)
-
-        state = %{
-          conn: conn,
-          ref: ref,
-          transport: transport,
-          socket: socket,
-          deadline: deadline,
-          status: nil,
-          headers: nil
-        }
-
-        case await_upgrade(state) do
-          {:ok, conn, websocket} ->
-            {result, conn, websocket} =
-              exchange(conn, ref, websocket, transport, socket, audio, model, language)
-
-            close_frame(conn, ref, websocket)
-            result
-
-          {:error, _reason} = error ->
-            error
-        end
-
-      {:error, _conn, _reason} ->
-        {:error, {502, connection_error()}}
-    end
-  end
-
   defp await_upgrade(state) do
-    case receive_transport(state.transport, state.socket, state.deadline) do
-      :timeout ->
-        {:error, {502, timeout_error()}}
-
-      {:ok, message} ->
-        handle_upgrade_message(state, message)
-    end
-  end
-
-  defp handle_upgrade_message(state, message) do
-    case Mint.WebSocket.stream(state.conn, message) do
+    case next_message(state) do
       :unknown ->
         await_upgrade(state)
 
-      {:ok, conn, responses} ->
-        handle_upgrade_responses(responses, state, conn)
+      :timeout ->
+        {:error, {502, timeout_error()}}
 
       {:error, _conn, _reason, _responses} ->
         {:error, {502, connection_error()}}
-    end
-  end
 
-  defp handle_upgrade_responses(responses, state, conn) do
-    case process_upgrade_responses(responses, conn, state.ref, state.status, state.headers) do
-      {:continue, conn, status, headers} ->
-        await_upgrade(%{state | conn: conn, status: status, headers: headers})
-
-      {:ok, conn, websocket} ->
-        {:ok, conn, websocket}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp process_upgrade_responses(responses, conn, ref, status, headers) do
-    Enum.reduce_while(responses, {:continue, conn, status, headers}, fn
-      {:status, ^ref, new_status}, {:continue, conn, _status, headers} ->
-        {:cont, {:continue, conn, new_status, headers}}
-
-      {:headers, ^ref, new_headers}, {:continue, conn, status, _headers} ->
-        {:cont, {:continue, conn, status, new_headers}}
-
-      {:done, ^ref}, {:continue, conn, status, headers} when status == 101 ->
-        case Mint.WebSocket.new(conn, ref, status, headers) do
-          {:ok, conn, websocket} -> {:halt, {:ok, conn, websocket}}
-          {:error, _conn, _reason} -> {:halt, {:error, {502, connection_error()}}}
+      {:ok, conn, responses} ->
+        case upgrade_responses(responses, %{state | conn: conn}) do
+          {:continue, state} -> await_upgrade(state)
+          result -> result
         end
+    end
+  end
 
-      {:done, ^ref}, _acc ->
-        {:halt, {:error, {502, connection_error()}}}
+  defp upgrade_responses(responses, %State{ref: ref} = state) do
+    Enum.reduce_while(responses, {:continue, state}, fn
+      {:status, ^ref, status}, {:continue, state} ->
+        {:cont, {:continue, %{state | status: status}}}
+
+      {:headers, ^ref, headers}, {:continue, state} ->
+        {:cont, {:continue, %{state | headers: headers}}}
+
+      {:done, ^ref}, {:continue, state} ->
+        {:halt, complete_upgrade(state, ref)}
 
       {:error, ^ref, _reason}, _acc ->
         {:halt, {:error, {502, connection_error()}}}
@@ -389,36 +386,37 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
     end)
   end
 
-  defp exchange(conn, ref, websocket, transport, socket, audio, model, language) do
-    with {:ok, conn, websocket} <-
-           send_frame(conn, ref, websocket, {:text, JSON.encode!(start_payload(model, language))}),
-         {:ok, conn, websocket} <- send_audio(conn, ref, websocket, audio),
-         {:ok, conn, websocket} <- send_frame(conn, ref, websocket, {:text, ""}) do
-      deadline = now() + @timeout_ms
+  defp complete_upgrade(%State{status: 101} = state, ref) do
+    case Mint.WebSocket.new(state.conn, ref, 101, state.headers) do
+      {:ok, conn, websocket} -> {:ok, %{state | conn: conn, websocket: websocket}}
+      {:error, _conn, _reason} -> {:error, {502, connection_error()}}
+    end
+  end
 
-      state = %{
-        conn: conn,
-        ref: ref,
-        websocket: websocket,
-        transport: transport,
-        socket: socket,
-        deadline: deadline,
-        finals: []
-      }
+  defp complete_upgrade(_state, _ref), do: {:error, {502, connection_error()}}
 
-      read_loop(state)
+  defp exchange(state, %Clip{audio: audio, model: model, language: language}) do
+    start_frame = {:text, JSON.encode!(start_payload(model, language))}
+
+    with {:ok, state} <- send_frame(state, start_frame),
+         {:ok, state} <- send_audio(state, audio),
+         {:ok, state} <- send_frame(state, {:text, ""}) do
+      read_loop(%{state | deadline: now() + @timeout_ms, finals: []})
     else
-      {:error, result, conn, websocket} -> {result, conn, websocket}
+      {:error, result, state} -> {result, state}
     end
   end
 
   defp start_payload(model, language) do
-    payload = %{
+    %{
       "model" => model,
       "audio_format" => "auto",
       "client_reference_id" => "open-webui"
     }
+    |> put_language_hints(language)
+  end
 
+  defp put_language_hints(payload, language) do
     case language_hints(language) do
       [] -> payload
       hints -> Map.put(payload, "language_hints", hints)
@@ -438,165 +436,167 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
 
   defp language_hints(_language), do: []
 
-  defp send_frame(conn, ref, websocket, frame) do
-    case Mint.WebSocket.encode(websocket, frame) do
+  defp send_frame(state, frame) do
+    case Mint.WebSocket.encode(state.websocket, frame) do
       {:ok, websocket, data} ->
-        case Mint.WebSocket.stream_request_body(conn, ref, data) do
-          {:ok, conn} -> {:ok, conn, websocket}
-          {:error, conn, _reason} -> {:error, transport_error(), conn, websocket}
-        end
+        send_encoded_frame(%{state | websocket: websocket}, data)
 
       {:error, websocket, _reason} ->
-        {:error, transport_error(), conn, websocket}
+        {:error, transport_error(), %{state | websocket: websocket}}
     end
   end
 
-  defp send_audio(conn, _ref, websocket, <<>>), do: {:ok, conn, websocket}
-
-  defp send_audio(conn, ref, websocket, audio) when byte_size(audio) <= @audio_chunk do
-    send_frame(conn, ref, websocket, {:binary, audio})
+  defp send_encoded_frame(state, data) do
+    case Mint.WebSocket.stream_request_body(state.conn, state.ref, data) do
+      {:ok, conn} -> {:ok, %{state | conn: conn}}
+      {:error, conn, _reason} -> {:error, transport_error(), %{state | conn: conn}}
+    end
   end
 
-  defp send_audio(conn, ref, websocket, <<chunk::binary-size(@audio_chunk), rest::binary>>) do
-    case send_frame(conn, ref, websocket, {:binary, chunk}) do
-      {:ok, conn, websocket} -> send_audio(conn, ref, websocket, rest)
-      error -> error
+  defp send_audio(state, <<>>), do: {:ok, state}
+
+  defp send_audio(state, audio) when byte_size(audio) <= @audio_chunk do
+    send_frame(state, {:binary, audio})
+  end
+
+  defp send_audio(state, <<chunk::binary-size(@audio_chunk), rest::binary>>) do
+    with {:ok, state} <- send_frame(state, {:binary, chunk}) do
+      send_audio(state, rest)
     end
   end
 
   defp read_loop(state) do
-    case receive_transport(state.transport, state.socket, state.deadline) do
-      :timeout ->
-        {{:error, {502, timeout_error()}}, state.conn, state.websocket}
-
-      {:ok, message} ->
-        handle_read_message(state, message)
-    end
-  end
-
-  defp handle_read_message(state, message) do
-    case Mint.WebSocket.stream(state.conn, message) do
+    case next_message(state) do
       :unknown ->
         read_loop(state)
 
-      {:ok, conn, responses} ->
-        handle_read_responses(state, conn, responses)
+      :timeout ->
+        {{:error, {502, timeout_error()}}, state}
 
       {:error, conn, reason, responses} ->
-        handle_read_stream_error(%{state | conn: conn}, reason, responses)
+        handle_read_error(%{state | conn: conn}, reason, responses)
+
+      {:ok, conn, responses} ->
+        handle_read_responses(%{state | conn: conn}, responses)
     end
   end
 
-  defp handle_read_responses(state, conn, responses) do
-    case process_responses(conn, state.ref, state.websocket, state.finals, responses) do
-      {:continue, conn, websocket, finals} ->
-        read_loop(%{state | conn: conn, websocket: websocket, finals: finals})
-
-      {:result, result, conn, websocket} ->
-        {result, conn, websocket}
+  defp next_message(state) do
+    case receive_transport(state.transport, state.socket, state.deadline) do
+      :timeout -> :timeout
+      {:ok, message} -> stream_transport(state.conn, message)
     end
   end
 
-  defp handle_read_stream_error(state, reason, responses) do
-    case process_responses(state.conn, state.ref, state.websocket, state.finals, responses) do
-      {:result, result, conn, websocket} ->
-        {result, conn, websocket}
-
-      {:continue, conn, websocket, _finals} ->
-        stream_closed_result(%{state | conn: conn, websocket: websocket}, reason)
+  defp stream_transport(conn, message) do
+    case Mint.WebSocket.stream(conn, message) do
+      :unknown -> :unknown
+      {:ok, conn, responses} -> {:ok, conn, responses}
+      {:error, conn, reason, responses} -> {:error, conn, reason, responses}
     end
   end
 
-  defp stream_closed_result(state, %Mint.TransportError{reason: :closed}) do
-    {{:error, {502, closed_error()}}, state.conn, state.websocket}
+  defp handle_read_responses(state, responses) do
+    case process_responses(responses, state) do
+      {:continue, state} -> read_loop(state)
+      {:result, result, state} -> {result, state}
+    end
   end
 
-  defp stream_closed_result(state, _reason) do
-    {transport_error(), state.conn, state.websocket}
+  defp handle_read_error(state, reason, responses) do
+    case process_responses(responses, state) do
+      {:result, result, state} ->
+        {result, state}
+
+      {:continue, state} ->
+        {closed_or_transport_error(reason), state}
+    end
   end
 
-  defp process_responses(conn, ref, websocket, finals, responses) do
-    Enum.reduce_while(responses, {:continue, conn, websocket, finals}, fn
-      {:data, ^ref, data}, {:continue, conn, websocket, finals} ->
-        reduce_data(conn, ref, websocket, finals, data)
+  defp closed_or_transport_error(%Mint.TransportError{reason: :closed}) do
+    {:error, {502, closed_error()}}
+  end
 
-      {:done, ^ref}, {:continue, conn, websocket, _finals} ->
-        {:halt, {:result, {:error, {502, closed_error()}}, conn, websocket}}
+  defp closed_or_transport_error(_reason), do: transport_error()
 
-      {:error, ^ref, _reason}, {:continue, conn, websocket, _finals} ->
-        {:halt, {:result, transport_error(), conn, websocket}}
+  defp process_responses(responses, %State{ref: ref} = state) do
+    Enum.reduce_while(responses, {:continue, state}, fn
+      {:data, ^ref, data}, {:continue, state} ->
+        decode_data(data, state)
+
+      {:done, ^ref}, {:continue, state} ->
+        {:halt, {:result, {:error, {502, closed_error()}}, state}}
+
+      {:error, ^ref, _reason}, {:continue, state} ->
+        {:halt, {:result, transport_error(), state}}
 
       _other, acc ->
         {:cont, acc}
     end)
   end
 
-  defp reduce_data(conn, ref, websocket, finals, data) do
-    case Mint.WebSocket.decode(websocket, data) do
+  defp decode_data(data, state) do
+    case Mint.WebSocket.decode(state.websocket, data) do
       {:ok, websocket, frames} ->
-        case process_frames(conn, ref, websocket, finals, frames) do
-          {:continue, conn, websocket, finals} ->
-            {:cont, {:continue, conn, websocket, finals}}
-
-          {:result, result, conn, websocket} ->
-            {:halt, {:result, result, conn, websocket}}
-        end
+        process_frames(frames, %{state | websocket: websocket})
 
       {:error, websocket, _reason} ->
-        {:halt, {:result, transport_error(), conn, websocket}}
+        {:halt, {:result, transport_error(), %{state | websocket: websocket}}}
     end
   end
 
-  defp process_frames(conn, ref, websocket, finals, frames) do
-    Enum.reduce_while(frames, {:continue, conn, websocket, finals}, fn frame, acc ->
-      {:continue, conn, websocket, finals} = acc
+  defp process_frames([], state), do: {:cont, {:continue, state}}
 
-      case process_frame(conn, ref, websocket, finals, frame) do
-        {:continue, conn, websocket, finals} ->
-          {:cont, {:continue, conn, websocket, finals}}
-
-        {:result, result, conn, websocket} ->
-          {:halt, {:result, result, conn, websocket}}
-      end
-    end)
+  defp process_frames([frame | frames], state) do
+    case process_frame(frame, state) do
+      {:continue, state} -> process_frames(frames, state)
+      result -> {:halt, result}
+    end
   end
 
-  defp process_frame(conn, _ref, websocket, finals, {:text, text}) do
+  defp process_frame({:text, text}, state) do
     case JSON.decode(text) do
-      {:ok, payload} when is_map(payload) ->
-        cond do
-          truthy?(payload["error_code"]) ->
-            detail = error_detail(payload)
-            {:result, {:error, {502, "Soniox STT error: " <> detail}}, conn, websocket}
-
-          truthy?(payload["finished"]) ->
-            finals = collect_tokens(payload["tokens"], finals)
-            transcript = finals |> Enum.reverse() |> Enum.join() |> String.trim()
-            {:result, {:ok, transcript}, conn, websocket}
-
-          true ->
-            finals = collect_tokens(payload["tokens"], finals)
-            {:continue, conn, websocket, finals}
-        end
-
-      _other ->
-        {:result, transport_error(), conn, websocket}
+      {:ok, %{} = payload} -> handle_payload(payload, state)
+      _other -> {:result, transport_error(), state}
     end
   end
 
-  defp process_frame(conn, ref, websocket, finals, {:ping, payload}) do
-    case send_frame(conn, ref, websocket, {:pong, payload}) do
-      {:ok, conn, websocket} -> {:continue, conn, websocket, finals}
-      {:error, result, conn, websocket} -> {:result, result, conn, websocket}
+  defp process_frame({:ping, payload}, state) do
+    case send_frame(state, {:pong, payload}) do
+      {:ok, state} -> {:continue, state}
+      {:error, result, state} -> {:result, result, state}
     end
   end
 
-  defp process_frame(conn, _ref, websocket, _finals, {:close, _code, _reason}) do
-    {:result, {:error, {502, closed_error()}}, conn, websocket}
+  defp process_frame({:close, _code, _reason}, state) do
+    {:result, {:error, {502, closed_error()}}, state}
   end
 
-  defp process_frame(conn, _ref, websocket, finals, _frame) do
-    {:continue, conn, websocket, finals}
+  defp process_frame(_frame, state), do: {:continue, state}
+
+  defp handle_payload(payload, state) do
+    cond do
+      truthy?(payload["error_code"]) ->
+        detail = error_detail(payload)
+        {:result, {:error, {502, "Soniox STT error: " <> detail}}, state}
+
+      truthy?(payload["finished"]) ->
+        finished_result(payload, state)
+
+      true ->
+        finals = collect_tokens(payload["tokens"], state.finals)
+        {:continue, %{state | finals: finals}}
+    end
+  end
+
+  defp finished_result(payload, state) do
+    transcript =
+      payload["tokens"]
+      |> collect_tokens(state.finals)
+      |> Enum.reverse()
+      |> join_text()
+
+    {:result, {:ok, transcript}, state}
   end
 
   defp error_detail(payload) do
@@ -612,12 +612,9 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
   defp collect_tokens(tokens, finals) when is_list(tokens) do
     Enum.reduce(tokens, finals, fn
       %{} = token, acc ->
-        text = token["text"]
-
-        if final_token?(token, text) do
-          [text | acc]
-        else
-          acc
+        case final_token_text(token) do
+          nil -> acc
+          text -> [text | acc]
         end
 
       _other, acc ->
@@ -627,15 +624,17 @@ defmodule SonioxOpenaiBridge.Transcription.Soniox do
 
   defp collect_tokens(_tokens, finals), do: finals
 
-  defp final_token?(token, text) do
-    is_binary(text) and text != "" and truthy?(token["is_final"]) and
-      String.trim(text) not in @control_tokens
+  defp final_token_text(%{} = token) do
+    if truthy?(token["is_final"]), do: token_text(token)
   end
 
-  defp close_frame(conn, ref, websocket) do
-    case Mint.WebSocket.encode(websocket, :close) do
-      {:ok, _websocket, data} -> Mint.WebSocket.stream_request_body(conn, ref, data)
-      {:error, _websocket, _reason} -> :ok
+  defp close_frame(state) do
+    case Mint.WebSocket.encode(state.websocket, :close) do
+      {:ok, _websocket, data} ->
+        Mint.WebSocket.stream_request_body(state.conn, state.ref, data)
+
+      {:error, _websocket, _reason} ->
+        :ok
     end
   end
 

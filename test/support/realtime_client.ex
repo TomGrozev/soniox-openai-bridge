@@ -277,39 +277,31 @@ defmodule SonioxOpenaiBridge.RealtimeClient do
 
   defp encode_and_send(state, frame) do
     case Mint.WebSocket.encode(state.ws, frame) do
-      {:ok, ws, data} ->
-        case Mint.WebSocket.stream_request_body(state.conn, state.ref, data) do
-          {:ok, conn} -> {:ok, %{state | conn: conn, ws: ws}}
-          {:error, conn, reason} -> {:error, reason, %{state | conn: conn, ws: ws}}
-        end
-
-      {:error, ws, reason} ->
-        {:error, reason, %{state | ws: ws}}
+      {:ok, ws, data} -> stream_payload(state, ws, data)
+      {:error, ws, reason} -> {:error, reason, %{state | ws: ws}}
     end
   end
 
   defp encode_and_send_batch(state, frames) do
-    result =
-      Enum.reduce_while(frames, {:ok, state.ws, []}, fn frame, {:ok, ws, acc} ->
-        case Mint.WebSocket.encode(ws, frame) do
-          {:ok, ws, data} -> {:cont, {:ok, ws, [acc, data]}}
-          {:error, ws, reason} -> {:halt, {:error, ws, reason}}
-        end
-      end)
+    case encode_frames(frames, state.ws) do
+      {:ok, ws, iodata} -> stream_payload(state, ws, IO.iodata_to_binary(iodata))
+      {:error, ws, reason} -> {:error, reason, %{state | ws: ws}}
+    end
+  end
 
-    case result do
-      {:ok, ws, data} ->
-        case Mint.WebSocket.stream_request_body(
-               state.conn,
-               state.ref,
-               IO.iodata_to_binary(data)
-             ) do
-          {:ok, conn} -> {:ok, %{state | conn: conn, ws: ws}}
-          {:error, conn, reason} -> {:error, reason, %{state | conn: conn, ws: ws}}
-        end
+  defp encode_frames(frames, ws) do
+    Enum.reduce_while(frames, {:ok, ws, []}, fn frame, {:ok, ws, acc} ->
+      case Mint.WebSocket.encode(ws, frame) do
+        {:ok, ws, data} -> {:cont, {:ok, ws, [acc, data]}}
+        {:error, ws, reason} -> {:halt, {:error, ws, reason}}
+      end
+    end)
+  end
 
-      {:error, ws, reason} ->
-        {:error, reason, %{state | ws: ws}}
+  defp stream_payload(state, ws, data) do
+    case Mint.WebSocket.stream_request_body(state.conn, state.ref, data) do
+      {:ok, conn} -> {:ok, %{state | conn: conn, ws: ws}}
+      {:error, conn, reason} -> {:error, reason, %{state | conn: conn, ws: ws}}
     end
   end
 

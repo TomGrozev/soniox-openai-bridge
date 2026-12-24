@@ -11,6 +11,7 @@ defmodule SonioxOpenaiBridge.ConfigTest do
 
       assert config.api_key == "secret"
       assert config.region == :us
+      assert config.omnio_base_url == "wss://interactions-rt.soniox.com/v1/interactions-websocket"
       assert config.omnio_api_key == nil
       assert config.omnio_voice == "Emma"
       assert config.omnio_tool_timeout_s == 600
@@ -57,6 +58,13 @@ defmodule SonioxOpenaiBridge.ConfigTest do
       {"SONIOX_REGION", " eu "},
       {"SONIOX_LOG_LEVEL", " info "},
       {"LISTEN_PORT", " 8099 "},
+      {"SONIOX_OMNIO_BASE_URL", ""},
+      {"SONIOX_OMNIO_BASE_URL", "   "},
+      {"SONIOX_OMNIO_BASE_URL", "http://omnio.test/v1/interactions-websocket"},
+      {"SONIOX_OMNIO_BASE_URL", "https://omnio.test/v1/interactions-websocket"},
+      {"SONIOX_OMNIO_BASE_URL", "omnio.test/v1/interactions-websocket"},
+      {"SONIOX_OMNIO_BASE_URL", "wss://"},
+      {"SONIOX_OMNIO_BASE_URL", "ws:///v1/interactions-websocket"},
       {"SONIOX_OMNIO_API_KEY", ""},
       {"SONIOX_OMNIO_VOICE", ""},
       {"SONIOX_OMNIO_TOOL_TIMEOUT_S", "0"},
@@ -101,6 +109,7 @@ defmodule SonioxOpenaiBridge.ConfigTest do
       env = %{
         "SONIOX_API_KEY" => "secret",
         "SONIOX_REGION" => "jp",
+        "SONIOX_OMNIO_BASE_URL" => "wss://omnio.test/v1/interactions-websocket",
         "SONIOX_OMNIO_API_KEY" => "omnio-secret",
         "SONIOX_OMNIO_VOICE" => "Voice",
         "SONIOX_OMNIO_TOOL_TIMEOUT_S" => "120",
@@ -120,6 +129,7 @@ defmodule SonioxOpenaiBridge.ConfigTest do
 
       assert config.api_key == "secret"
       assert config.region == :jp
+      assert config.omnio_base_url == "wss://omnio.test/v1/interactions-websocket"
       assert config.omnio_api_key == "omnio-secret"
       assert config.omnio_voice == "Voice"
       assert config.omnio_tool_timeout_s == 120
@@ -133,6 +143,17 @@ defmodule SonioxOpenaiBridge.ConfigTest do
       assert config.log_level == :debug
       assert config.metrics_port == 9600
       assert config.listen_port == 9000
+    end
+
+    test "accepts ws and wss Omnio base URLs with a host" do
+      for url <- [
+            "ws://omnio.test/v1/interactions-websocket",
+            "wss://omnio.test/v1/interactions-websocket",
+            "ws://127.0.0.1:8080/v1/interactions-websocket"
+          ] do
+        assert {:ok, config} = Config.load(Map.put(@required, "SONIOX_OMNIO_BASE_URL", url))
+        assert config.omnio_base_url == url
+      end
     end
 
     test "accepts every region and logger level in the spec" do

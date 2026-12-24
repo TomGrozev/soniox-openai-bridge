@@ -177,59 +177,75 @@ defmodule SonioxOpenaiBridge.Speech.Pool do
   end
 
   defp dial(state) do
-    base_url = Application.fetch_env!(@app, :tts_base_url)
-    config = Application.fetch_env!(@app, Config)
-    uri = URI.parse(base_url)
-    headers = [{"authorization", "Bearer " <> config.api_key}]
+    endpoint = websocket_endpoint()
 
-    {ws_scheme, http_scheme} =
-      case uri.scheme do
-        "wss" -> {:wss, :https}
-        "ws" -> {:ws, :http}
-      end
-
-    port = uri.port || if(ws_scheme == :wss, do: 443, else: 80)
-    path = String.trim_trailing(uri.path || "", "/") <> @websocket_path
-
-    case do_dial(http_scheme, uri.host, port, ws_scheme, path, headers) do
+    case do_dial(endpoint) do
       {:ok, http, ws, ref} ->
-        socket = Mint.HTTP.get_socket(http)
-        id = make_ref()
-        timer = Process.send_after(self(), {:keepalive, id}, keepalive_interval_ms())
-
-        conn = %Connection{
-          id: id,
-          http: http,
-          ws: ws,
-          ref: ref,
-          socket: socket,
-          streams: %{},
-          keepalive_timer: timer
-        }
-
-        {:ok, conn, put_in(state.conns[id], conn)}
+        conn = start_connection(http: http, ws: ws, ref: ref)
+        {:ok, conn, put_in(state.conns[conn.id], conn)}
 
       {:error, reason} ->
         {:error, reason, state}
     end
   end
 
-  defp do_dial(http_scheme, host, port, ws_scheme, path, headers) do
+  defp websocket_endpoint do
+    uri = URI.parse(Application.fetch_env!(@app, :tts_base_url))
+    config = Application.fetch_env!(@app, Config)
+    {ws_scheme, http_scheme} = scheme_pair(uri.scheme)
+
+    %{
+      host: uri.host,
+      port: uri.port || default_port(ws_scheme),
+      ws_scheme: ws_scheme,
+      http_scheme: http_scheme,
+      path: String.trim_trailing(uri.path || "", "/") <> @websocket_path,
+      headers: [{"authorization", "Bearer " <> config.api_key}]
+    }
+  end
+
+  defp scheme_pair(uri_scheme) do
+    case uri_scheme do
+      "wss" -> {:wss, :https}
+      "ws" -> {:ws, :http}
+    end
+  end
+
+  defp default_port(:wss), do: 443
+  defp default_port(:ws), do: 80
+
+  defp start_connection(opts) do
+    http = Keyword.fetch!(opts, :http)
+    id = make_ref()
+    timer = Process.send_after(self(), {:keepalive, id}, keepalive_interval_ms())
+
+    %Connection{
+      id: id,
+      http: http,
+      ws: Keyword.fetch!(opts, :ws),
+      ref: Keyword.fetch!(opts, :ref),
+      socket: Mint.HTTP.get_socket(http),
+      streams: %{},
+      keepalive_timer: timer
+    }
+  end
+
+  defp do_dial(endpoint) do
     connect_opts = [mode: :passive, protocols: [:http1]]
 
-    case Mint.HTTP.connect(http_scheme, host, port, connect_opts) do
+    case Mint.HTTP.connect(endpoint.http_scheme, endpoint.host, endpoint.port, connect_opts) do
       {:ok, http} ->
-        upgrade_connection(http, ws_scheme, path, headers)
+        upgrade_connection(http, endpoint)
 
       {:error, error} ->
         {:error, format_reason(error)}
     end
   end
 
-  defp upgrade_connection(http, ws_scheme, path, headers) do
+  defp upgrade_connection(http, endpoint) do
     deadline = System.monotonic_time(:millisecond) + @connect_timeout_ms
 
-    case Mint.WebSocket.upgrade(ws_scheme, http, path, headers) do
+    case Mint.WebSocket.upgrade(endpoint.ws_scheme, http, endpoint.path, endpoint.headers) do
       {:ok, http, ref} ->
         case await_upgrade(http, ref, nil, nil, deadline) do
           {:ok, http, status, response_headers} ->
