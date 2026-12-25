@@ -19,13 +19,6 @@ defmodule SonioxOpenaiBridge.Catalog do
     base_url = Application.fetch_env!(@app, :stt_base_url)
     key = {__MODULE__, base_url}
 
-    case cached(key) do
-      {:ok, catalog} -> {:ok, catalog}
-      :miss -> fetch_and_cache(key, base_url)
-    end
-  end
-
-  defp fetch_and_cache(key, base_url) do
     :global.trans({{__MODULE__, base_url}, self()}, fn ->
       case cached(key) do
         {:ok, catalog} -> {:ok, catalog}

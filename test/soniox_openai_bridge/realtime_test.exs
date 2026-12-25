@@ -6,6 +6,7 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
   require Logger
 
   alias SonioxOpenaiBridge.{Config, FakeOmnio, FakeSoniox, LogFormatter, RealtimeClient}
+  alias SonioxOpenaiBridge.Realtime.Admission
 
   @app :soniox_openai_bridge
   @call_registry SonioxOpenaiBridge.Realtime.CallRegistry
@@ -493,6 +494,47 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     assert_receive {:telemetry_event, [:soniox_openai_bridge, :call, :rejected], %{count: 1},
                     %{}},
                    2_000
+  end
+
+  test "concurrent call admission respects the cap without overshoot or reject-all" do
+    ensure_call_registry()
+    cap = 3
+    callers = 12
+    parent = self()
+
+    tasks =
+      Enum.map(1..callers, fn _ ->
+        Task.async(fn ->
+          result = Admission.admit(cap)
+          send(parent, {:admitted, self(), result})
+
+          case result do
+            {:ok, _call_id} ->
+              receive do
+                :release -> :ok
+              end
+
+            :at_capacity ->
+              :ok
+          end
+        end)
+      end)
+
+    results =
+      for _ <- 1..callers do
+        assert_receive {:admitted, pid, result}, 2_000
+        {pid, result}
+      end
+
+    accepted = for {pid, {:ok, _call_id}} <- results, do: pid
+    rejected = for {_pid, :at_capacity} <- results, do: true
+
+    assert length(accepted) == cap
+    assert length(rejected) == callers - cap
+    assert Registry.count(@call_registry) == cap
+
+    Enum.each(accepted, &send(&1, :release))
+    Task.await_many(tasks, 2_000)
   end
 
   @spec handle_telemetry([atom()], map(), map(), pid()) :: term()

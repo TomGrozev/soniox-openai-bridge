@@ -1,19 +1,8 @@
 defmodule SonioxOpenaiBridge do
   @moduledoc """
-  Documentation for `SonioxOpenaiBridge`.
+  OpenAI-compatible HTTP bridge over Soniox speech APIs.
+
+  Exposes realtime translation, audio transcription, speech synthesis with a
+  cached model and voice catalog, and Prometheus metrics.
   """
-
-  @doc """
-  Hello world.
-
-  ## Examples
-
-      iex> SonioxOpenaiBridge.hello()
-      :world
-
-  """
-  @spec hello() :: :world
-  def hello do
-    :world
-  end
 end
