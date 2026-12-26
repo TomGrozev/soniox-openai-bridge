@@ -1,0 +1,49 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended"],
+  labels: ["dependencies"],
+  enabledManagers: [
+    // mix covers mix.exs and mix.lock (Hex packages).
+    "mix",
+    "github-actions",
+    "dockerfile",
+    "asdf",
+    "custom.regex",
+  ],
+  packageRules: [
+    {
+      description: "Group and automerge Wolfi base image updates",
+      matchDatasources: ["docker"],
+      matchDepNames: ["cgr.dev/chainguard/wolfi-base"],
+      groupName: "wolfi-base",
+      automerge: true,
+      platformAutomerge: true,
+    },
+    {
+      description: "Group Elixir updates from .tool-versions and the Dockerfile zip",
+      matchManagers: ["asdf", "custom.regex"],
+      matchPackageNames: ["elixir-lang/elixir"],
+      groupName: "elixir",
+    },
+  ],
+  customManagers: [
+    {
+      customType: "regex",
+      description: "Update Elixir OTP zip version and sha256 in the root Dockerfile",
+      // Contract with the root Dockerfile:
+      //   # renovate: datasource=github-releases depName=elixir-lang/elixir
+      //   ARG ELIXIR_SHA256=<64 hex chars>
+      //   RUN curl -fsSL -o /tmp/elixir.zip "https://github.com/elixir-lang/elixir/releases/download/v<version>/elixir-otp-28.zip" \
+      // github-releases resolves versions only; its digest is the tag commit SHA.
+      // github-release-attachments hashes the matching release asset so the
+      // ELIXIR_SHA256 value stays correct on version bumps.
+      managerFilePatterns: ["/^Dockerfile$/"],
+      matchStrings: [
+        "# renovate: datasource=github-releases depName=elixir-lang/elixir\\nARG ELIXIR_SHA256=(?<currentDigest>[0-9a-f]{64})\\nRUN curl -fsSL -o /tmp/elixir\\.zip \"https://github\\.com/elixir-lang/elixir/releases/download/(?<currentValue>v[^/]+)/elixir-otp-\\d+\\.zip\"",
+      ],
+      depNameTemplate: "elixir-lang/elixir",
+      datasourceTemplate: "github-release-attachments",
+      versioningTemplate: "semver",
+    },
+  ],
+}

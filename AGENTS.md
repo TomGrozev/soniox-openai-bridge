@@ -22,6 +22,8 @@ elixir (stack pack: rule://stack-elixir)
 
 Run `mix precommit` before every commit. It runs:
 
+- `mix hex.audit`
+- `mix deps.audit`
 - `mix compile --warnings-as-errors`
 - `mix deps.unlock --unused`
 - `mix format --check-formatted`

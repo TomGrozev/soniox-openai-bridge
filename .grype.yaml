@@ -1,0 +1,7 @@
+# Single source of truth for accepted Grype findings. After editing this file,
+# regenerate SECURITY.md with `python3 scripts/gen-security-md.py .`; CI checks
+# that SECURITY.md matches. Keep entries scoped to specific vulnerability IDs
+# so any other HIGH finding still fails the scan.
+ignore:
+  - vulnerability: CVE-2026-146837
+    reason: "glibc 2.44-r38 on wolfi-base is affected and no patched Wolfi package is available yet; accepted temporarily, review by 2027-03-22"
