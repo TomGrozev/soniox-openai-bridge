@@ -357,8 +357,8 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
     end
   end
 
-  describe "ignored client events" do
-    test "response.create, commit, clear and conversation.item.create are ignored" do
+  describe "client events with no direct reply" do
+    test "response.create records metadata without replying; other ignored events send nothing" do
       {client, omnio} = ready_call()
 
       events = [
@@ -391,6 +391,10 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       pcm = <<1, 2>>
       assert :ok = RealtimeClient.send_event(client, append_event(pcm))
       assert recv_binary_frame(omnio) == pcm
+
+      send(omnio, {:fake_send, output_start(0)})
+      [created, _added] = recv_client_events(client, 2)
+      assert created["response"]["metadata"] == %{"status" => "working"}
     end
   end
 

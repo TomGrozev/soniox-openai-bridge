@@ -195,7 +195,15 @@ defmodule SonioxOpenaiBridge.Realtime.OmnioProtocol do
   defp handle_user_message("user_input", message, state) do
     {item_id, started?, state} = current_utterance(state)
     events = Translate.user_input(message, item_id, started?)
-    ClientQueue.push(%{state | user_utterance: nil}, events)
+
+    state = %{
+      state
+      | user_utterance: nil,
+        last_input_item_id: item_id,
+        response_metadata: nil
+    }
+
+    ClientQueue.push(state, events)
   end
 
   defp handle_user_hearing(message, text, state) do

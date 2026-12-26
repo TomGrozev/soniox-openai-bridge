@@ -46,6 +46,10 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
     handle_cancel(state)
   end
 
+  defp dispatch(%{"type" => "response.create"} = event, state) do
+    {:ok, %{state | response_metadata: response_metadata(event)}}
+  end
+
   defp dispatch(%{"type" => type}, state) when is_binary(type) do
     Logger.debug("ignoring client event", call_id: state.call_id, event: type)
     {:ok, state}
@@ -189,6 +193,11 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
 
     {:ok, state}
   end
+
+  defp response_metadata(%{"response" => %{"metadata" => metadata}}) when is_map(metadata),
+    do: metadata
+
+  defp response_metadata(_event), do: nil
 
   defp handle_cancel(%CallState{active_output: nil} = state), do: {:ok, state}
 

@@ -2,7 +2,7 @@
 
 ## Version source
 
-The version lives in `mix.exs` (`version: "0.1.0"` today).
+The version lives in `mix.exs`.
 `scripts/image-version.sh` prints it, and validates a tag argument: a release
 tag must match `vX.Y.Z` exactly and strip to the `mix.exs` version, or the
 script (and with it the workflow's version job) fails. This is what keeps

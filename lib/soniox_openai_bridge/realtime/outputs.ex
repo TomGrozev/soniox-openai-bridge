@@ -35,7 +35,11 @@ defmodule SonioxOpenaiBridge.Realtime.Outputs do
         }
 
         state = start_position_timer(state, output_index)
-        ClientQueue.push(state, Translate.output_started(message, resp_id, item_id))
+
+        ClientQueue.push(
+          state,
+          Translate.output_started(message, resp_id, item_id, CallState.response_metadata(state))
+        )
 
       _other ->
         Logger.debug("ignoring Omnio output start", call_id: state.call_id)

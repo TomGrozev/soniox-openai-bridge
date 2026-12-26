@@ -95,7 +95,8 @@ defmodule SonioxOpenaiBridge.Realtime.Tools do
       event: "tool_call"
     )
 
-    ClientQueue.push(state, Translate.tool_call(message, resp_id, item_id))
+    metadata = CallState.tool_metadata(state)
+    ClientQueue.push(state, Translate.tool_call(message, resp_id, item_id, metadata))
   end
 
   defp new_tool_call(call_id, name, resp_id, item_id, config) do

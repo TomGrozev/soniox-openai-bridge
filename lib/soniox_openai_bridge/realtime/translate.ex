@@ -212,17 +212,12 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   @doc """
   Maps Omnio's `agent_output_start` message to response and assistant item events.
   """
-  @spec output_started(event(), String.t(), String.t()) :: [event()]
-  def output_started(_message, resp_id, item_id) do
+  @spec output_started(event(), String.t(), String.t(), map()) :: [event()]
+  def output_started(_message, resp_id, item_id, metadata \\ %{}) do
     [
       %{
         "type" => "response.created",
-        "response" => %{
-          "id" => resp_id,
-          "object" => "realtime.response",
-          "status" => "in_progress",
-          "output" => []
-        }
+        "response" => response_started(resp_id, metadata)
       },
       %{
         "type" => "response.output_item.added",
@@ -344,8 +339,8 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   @doc """
   Maps Omnio's `tool_call` message to a function call item for the client.
   """
-  @spec tool_call(event(), String.t(), String.t()) :: [event()]
-  def tool_call(message, resp_id, item_id) do
+  @spec tool_call(event(), String.t(), String.t(), map()) :: [event()]
+  def tool_call(message, resp_id, item_id, metadata \\ %{}) do
     call_id = map_get(message, "call_id")
     name = text_value(message, "name")
     arguments = text_value(message, "arguments")
@@ -353,12 +348,7 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
     [
       %{
         "type" => "response.created",
-        "response" => %{
-          "id" => resp_id,
-          "object" => "realtime.response",
-          "status" => "in_progress",
-          "output" => []
-        }
+        "response" => response_started(resp_id, metadata)
       },
       %{
         "type" => "response.output_item.added",
@@ -450,6 +440,21 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   @max_audio_frame 65_534
   @max_answer_bytes 65_536
   @answer_cut_note "\n\n[answer cut: exceeded 65,536 bytes]"
+
+  defp response_started(resp_id, metadata) when map_size(metadata) > 0 do
+    Map.put(base_response(resp_id), "metadata", metadata)
+  end
+
+  defp response_started(resp_id, _metadata), do: base_response(resp_id)
+
+  defp base_response(resp_id) do
+    %{
+      "id" => resp_id,
+      "object" => "realtime.response",
+      "status" => "in_progress",
+      "output" => []
+    }
+  end
 
   defp function_call_item(item_id, status, call_id, name, arguments) do
     %{

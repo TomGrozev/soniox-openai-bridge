@@ -81,7 +81,7 @@ The Omnio model is taken from the `model` query parameter (defaulting to
 | `conversation.item.create` | A `function_call_output` item completes a pending tool call (see below); other items are ignored. |
 | `conversation.item.truncate` | Corrects the played position reported to Omnio for that item. |
 | `response.cancel` | Cuts the active Omnio output. |
-| `response.create` | Accepted and ignored; Omnio owns turn-taking (ADR 0001). |
+| `response.create` | No response is triggered; Omnio owns turn-taking (ADR 0001). Its `response.metadata` is copied onto the next bridge-made `response.created`, with the latest transcribed `input_item_id` on tool calls. |
 | other events | Ignored, logged at debug level. |
 
 Omnio's spoken outputs map to `response.created`, `response.output_item.added`,

@@ -55,6 +55,8 @@ defmodule SonioxOpenaiBridge.Realtime.CallState do
           outputs: %{optional(non_neg_integer()) => output()},
           active_output: non_neg_integer() | nil,
           user_utterance: Utterance.t() | nil,
+          last_input_item_id: String.t() | nil,
+          response_metadata: map() | nil,
           tool_calls: %{optional(String.t()) => ToolCall.t()},
           input_audio_bytes: non_neg_integer(),
           output_audio_bytes: non_neg_integer(),
@@ -81,6 +83,8 @@ defmodule SonioxOpenaiBridge.Realtime.CallState do
     :last_session_event,
     :active_output,
     :user_utterance,
+    :last_input_item_id,
+    :response_metadata,
     :started_at_ms,
     :max_call_timer,
     :position_timer,
@@ -124,6 +128,32 @@ defmodule SonioxOpenaiBridge.Realtime.CallState do
     case Enum.find(state.outputs, fn {_index, output} -> output.item_id == item_id end) do
       {output_index, output} -> {:ok, output_index, output}
       nil -> :error
+    end
+  end
+
+  @spec response_metadata(t()) :: map()
+  def response_metadata(%__MODULE__{response_metadata: metadata})
+      when is_map(metadata) and map_size(metadata) > 0 do
+    metadata
+  end
+
+  def response_metadata(%__MODULE__{last_input_item_id: item_id}) when is_binary(item_id) do
+    %{"input_item_id" => item_id}
+  end
+
+  def response_metadata(_state), do: %{}
+
+  @spec tool_metadata(t()) :: map()
+  def tool_metadata(%__MODULE__{} = state) do
+    metadata =
+      case state.response_metadata do
+        metadata when is_map(metadata) -> metadata
+        _other -> %{}
+      end
+
+    case state.last_input_item_id do
+      item_id when is_binary(item_id) -> Map.put(metadata, "input_item_id", item_id)
+      _other -> metadata
     end
   end
 

@@ -15,6 +15,16 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
   test "Omnio tool_call reaches client and completed, failed and deferred outputs return tool results" do
     {client, omnio} = ready_call()
 
+    assert :ok =
+             RealtimeClient.send_event(client, %{
+               "type" => "response.create",
+               "response" => %{
+                 "metadata" => %{"input_item_id" => "item_1"},
+                 "tools" => [],
+                 "tool_choice" => "none"
+               }
+             })
+
     cases = [
       {"call_done", "completed", "the answer", "result", "the answer", "error"},
       {"call_fail", "failed", "boom", "error", "boom", "result"},
@@ -38,6 +48,7 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
 
       events = recv_client_events(client, 5)
       assert Enum.map(events, & &1["type"]) == @tool_events
+      assert hd(events)["response"]["metadata"] == %{"input_item_id" => "item_1"}
       resp_id = hd(events)["response"]["id"]
       refute_receive {:realtime_client, ^client, {:text, %{"type" => "response.done"}}}, 100
 
@@ -219,7 +230,7 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
     refute_receive {:realtime_client, ^client, {:text, %{"type" => "response.done"}}}, 100
   end
 
-  test "status prompt response.create is dropped and non-function item events stay ignored" do
+  test "response.create is not answered and tool calls carry the last transcribed input item" do
     {client, omnio} = ready_call()
 
     assert :ok = RealtimeClient.send_event(client, %{"type" => "response.create"})
@@ -232,6 +243,15 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
 
     refute_receive {:realtime_client, ^client, {:text, _}}, 150
     refute_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], _payload}, 150
+
+    send(omnio, {:fake_send, %{"type" => "user_input", "text" => "hello"}})
+    [_, completed] = recv_client_events(client, 2)
+    input_item_id = completed["item_id"]
+
+    send(omnio, {:fake_send, tool_call("call_after_input")})
+    tool_events = recv_client_events(client, 5)
+    assert Enum.map(tool_events, & &1["type"]) == @tool_events
+    assert hd(tool_events)["response"]["metadata"]["input_item_id"] == input_item_id
   end
 
   test "tool call telemetry stops exactly once per finished call" do
