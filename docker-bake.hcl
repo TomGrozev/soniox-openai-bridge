@@ -1,11 +1,22 @@
-target "docker-metadata-action" {}
-
 variable "APP" {
   default = "soniox-openai-bridge"
 }
 
-# Supplied by the image workflow from mix.exs; no default on purpose.
-variable "VERSION" {}
+variable "IMAGE" {
+  default = "ghcr.io/tomgrozev/soniox-openai-bridge"
+}
+
+# Safe default so `image-all` never produces an untagged image; the workflow
+# overrides this with the immutable `sha-<short>` candidate tag on publish.
+variable "TAG" {
+  default = "dev"
+}
+
+# Safe default so a bare `docker buildx bake` still produces a valid tag
+# (never `soniox-openai-bridge:`); the workflow overrides this from mix.exs.
+variable "VERSION" {
+  default = "dev"
+}
 
 variable "SOURCE" {
   default = "https://github.com/TomGrozev/soniox-openai-bridge"
@@ -16,7 +27,6 @@ group "default" {
 }
 
 target "image" {
-  inherits = ["docker-metadata-action"]
   args = {
     VERSION = "${VERSION}"
   }
@@ -33,9 +43,10 @@ target "image-local" {
 }
 
 target "image-all" {
-  inherits  = ["image"]
+  inherits = ["image"]
   platforms = [
     "linux/amd64",
     "linux/arm64"
   ]
+  tags = ["${IMAGE}:${TAG}"]
 }

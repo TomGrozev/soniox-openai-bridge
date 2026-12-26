@@ -43,18 +43,21 @@ defmodule SonioxOpenaiBridge.Transcription do
         process_upload(conn, body, config, started)
 
       {:error, :too_large, conn} ->
-        reject_too_large(conn, config, 0, started)
+        reject_too_large(drain_body(conn), config, 0, started)
 
       {:error, :read_failed, conn} ->
         fail(conn, 400, @read_failed_message, audio_meta(config.stt_model), started)
     end
   end
 
-  # Reads at most the cap so the HTTP layer does not have to drain a huge body later.
+  # The adapter closes the socket on a 413 without consuming unread request data,
+  # which sends a TCP RST and can hide the response from the client. Discard the
+  # rest of the body in bounded chunks first so the 413 is delivered cleanly.
   defp drain_body(conn) do
-    case read_body_capped(conn) do
-      {:ok, _body, conn} -> conn
-      {:error, _reason, conn} -> conn
+    case read_body(conn, length: @read_chunk_bytes, read_length: @read_chunk_bytes) do
+      {:ok, _chunk, conn} -> conn
+      {:more, _chunk, conn} -> drain_body(conn)
+      {:error, _reason} -> conn
     end
   end
 
