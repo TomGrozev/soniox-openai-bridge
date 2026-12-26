@@ -3,6 +3,22 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
 
   alias SonioxOpenaiBridge.RealtimeClient
 
+  defp chat_context_event(text) do
+    %{
+      "type" => "conversation.item.create",
+      "item" => %{
+        "id" => "chat_context_1",
+        "type" => "message",
+        "role" => "system",
+        "content" => [%{"type" => "input_text", "text" => text}]
+      }
+    }
+  end
+
+  defp recv_omnio_texts(omnio, count) do
+    Enum.map(1..count, fn _ -> recv_omnio_json(omnio) end)
+  end
+
   describe "client audio append" do
     test "a 100 KB append reaches Omnio as several even binary frames under 65,536 bytes" do
       {client, omnio} = ready_call()
@@ -231,7 +247,7 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       refute second_committed["item_id"] == first_committed["item_id"]
     end
 
-    test "user_hearing snapshots yield speech_started and speech_stopped only" do
+    test "user_hearing snapshots yield speech_started, then retract emits stopped, committed and empty completed" do
       {client, omnio} = ready_call()
 
       send(
@@ -258,10 +274,17 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
         {:fake_send, %{"type" => "user_hearing", "final" => "", "nonfinal" => ""}}
       )
 
-      stopped = recv_client_event(client)
+      [stopped, committed, completed] = recv_client_events(client, 3)
       assert stopped["type"] == "input_audio_buffer.speech_stopped"
       assert stopped["item_id"] == item_id
       assert stopped["audio_end_ms"] == 0
+      assert committed["type"] == "input_audio_buffer.committed"
+      assert committed["item_id"] == item_id
+      assert committed["previous_item_id"] == nil
+      assert completed["type"] == "conversation.item.input_audio_transcription.completed"
+      assert completed["item_id"] == item_id
+      assert completed["content_index"] == 0
+      assert completed["transcript"] == ""
       refute_receive {:realtime_client, ^client, {:text, _extra}}, 150
 
       send(
@@ -270,6 +293,15 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       )
 
       refute_receive {:realtime_client, ^client, {:text, _extra}}, 150
+
+      send(
+        omnio,
+        {:fake_send, %{"type" => "user_hearing", "final" => "", "nonfinal" => "Next"}}
+      )
+
+      restarted = recv_client_event(client)
+      assert restarted["type"] == "input_audio_buffer.speech_started"
+      refute restarted["item_id"] == item_id
     end
 
     test "user_input after non-empty user_hearing yields speech_stopped then committed and completed" do
@@ -301,6 +333,57 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
       assert completed["item_id"] == item_id
       assert completed["content_index"] == 0
       assert completed["transcript"] == "Hello"
+    end
+  end
+
+  describe "Omnio chat context" do
+    test "system snapshots become state chunks, unchanged snapshots send nothing, and removals clear chunks" do
+      {client, omnio} = ready_call()
+
+      first_text = String.duplicate("a", 4_001)
+
+      assert :ok =
+               RealtimeClient.send_event(client, chat_context_event(first_text))
+
+      [first_chunk, second_chunk] = recv_omnio_texts(omnio, 2)
+
+      assert first_chunk == %{
+               "type" => "state",
+               "name" => "chat_context_1",
+               "content" => String.duplicate("a", 4_000)
+             }
+
+      assert second_chunk == %{
+               "type" => "state",
+               "name" => "chat_context_2",
+               "content" => "a"
+             }
+
+      assert :ok =
+               RealtimeClient.send_event(client, chat_context_event(first_text))
+
+      refute_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], _unchanged}, 150
+
+      assert :ok =
+               RealtimeClient.send_event(client, %{
+                 "type" => "conversation.item.delete",
+                 "item_id" => "chat_context_0"
+               })
+
+      refute_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], _delete}, 150
+
+      assert :ok =
+               RealtimeClient.send_event(client, chat_context_event("short history"))
+
+      [updated, cleared] = recv_omnio_texts(omnio, 2)
+
+      assert updated == %{
+               "type" => "state",
+               "name" => "chat_context_1",
+               "content" => "short history"
+             }
+
+      assert cleared == %{"type" => "state", "name" => "chat_context_2", "content" => nil}
     end
   end
 
@@ -358,7 +441,7 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
   end
 
   describe "client events with no direct reply" do
-    test "response.create records metadata without replying; other ignored events send nothing" do
+    test "response.create is acknowledged without Omnio traffic; other ignored events send nothing" do
       {client, omnio} = ready_call()
 
       events = [
@@ -385,8 +468,18 @@ defmodule SonioxOpenaiBridge.RealtimeAudioTest do
 
       assert :ok = RealtimeClient.send_batch(client, events)
 
+      acknowledgements = recv_client_events(client, 4)
+
+      assert Enum.map(acknowledgements, & &1["type"]) == [
+               "response.created",
+               "response.done",
+               "response.created",
+               "response.done"
+             ]
+
+      assert Enum.all?(acknowledgements, &(not Map.has_key?(&1["response"], "metadata")))
       refute_receive {:fake_omnio_websocket_frame, ^omnio, _opcode, _payload}, 200
-      refute_receive {:realtime_client, ^client, {:text, _event}}, 200
+      refute_receive {:realtime_client, ^client, {:text, _event}}, 150
 
       pcm = <<1, 2>>
       assert :ok = RealtimeClient.send_event(client, append_event(pcm))

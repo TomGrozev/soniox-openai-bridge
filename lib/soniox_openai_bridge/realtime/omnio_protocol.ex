@@ -215,8 +215,14 @@ defmodule SonioxOpenaiBridge.Realtime.OmnioProtocol do
         started?: utterance.started?
       )
 
-    utterance = %{utterance | started?: text != ""}
-    ClientQueue.push(%{state | user_utterance: utterance}, events)
+    state =
+      if text == "" do
+        %{state | user_utterance: nil}
+      else
+        %{state | user_utterance: %{utterance | started?: true}}
+      end
+
+    ClientQueue.push(state, events)
   end
 
   defp hearing_text(message) do

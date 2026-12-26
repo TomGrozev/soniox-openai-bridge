@@ -47,7 +47,9 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
   end
 
   defp dispatch(%{"type" => "response.create"} = event, state) do
-    {:ok, %{state | response_metadata: response_metadata(event)}}
+    {resp_id, state} = CallState.allocate_id(state, "resp")
+    state = %{state | response_metadata: response_metadata(event)}
+    ClientQueue.push(state, Translate.response_ack(resp_id))
   end
 
   defp dispatch(%{"type" => type}, state) when is_binary(type) do
@@ -78,13 +80,7 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
   end
 
   defp build_and_send_create(event, state) do
-    opts = [
-      default_voice: state.config.omnio_voice,
-      max_duration_ms: CallState.max_call_duration_ms(),
-      tool_timeout_s: state.config.omnio_tool_timeout_s
-    ]
-
-    case Translate.build_create(event, opts) do
+    case Translate.build_create(event, create_opts(state)) do
       {:error, error} ->
         CallLifecycle.fail(state, :session_too_large, error)
 
@@ -144,13 +140,7 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
     session_event =
       state.last_session_event || %{"type" => "session.update", "session" => %{}}
 
-    opts = [
-      default_voice: state.config.omnio_voice,
-      max_duration_ms: CallState.max_call_duration_ms(),
-      tool_timeout_s: state.config.omnio_tool_timeout_s
-    ]
-
-    case Translate.build_create(session_event, opts) do
+    case Translate.build_create(session_event, create_opts(state)) do
       {:error, error} ->
         CallLifecycle.fail(state, :session_too_large, error)
 
@@ -163,6 +153,15 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
   end
 
   defp ensure_create_then_send_audio(chunks, state), do: send_audio_chunks(chunks, state)
+
+  defp create_opts(state) do
+    [
+      model: state.model,
+      default_voice: state.config.omnio_voice,
+      max_duration_ms: CallState.max_call_duration_ms(),
+      tool_timeout_s: state.config.omnio_tool_timeout_s
+    ]
+  end
 
   defp send_audio_chunks([], state), do: {:ok, state}
 
@@ -185,6 +184,21 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
     Tools.handle_function_call_output(event, state)
   end
 
+  defp handle_item_create(
+         %{"item" => %{"role" => "system"}},
+         %CallState{session_update: nil} = state
+       ) do
+    Logger.debug("ignoring chat context before session.update", call_id: state.call_id)
+    {:ok, state}
+  end
+
+  defp handle_item_create(%{"item" => %{"role" => "system"} = item}, state) do
+    case Translate.chat_context_text(item) do
+      {:ok, text} -> send_chat_context(text, state)
+      :error -> {:ok, state}
+    end
+  end
+
   defp handle_item_create(event, state) do
     Logger.debug("ignoring client event",
       call_id: state.call_id,
@@ -192,6 +206,27 @@ defmodule SonioxOpenaiBridge.Realtime.ClientEvents do
     )
 
     {:ok, state}
+  end
+
+  defp send_chat_context(text, state) do
+    {updates, chunks} = Translate.chat_context_state_updates(text, state.chat_context_chunks)
+    send_omnio_messages(updates, %{state | chat_context_chunks: chunks})
+  end
+
+  defp send_omnio_messages([], state), do: {:ok, state}
+
+  defp send_omnio_messages([message | rest], state) do
+    case OmnioTransport.send_message(state, message) do
+      {:ok, state} ->
+        send_omnio_messages(rest, state)
+
+      {:error, _reason, state} ->
+        CallLifecycle.fail(
+          state,
+          :omnio_send_failed,
+          Translate.error_event("omnio_send_failed", "could not send chat context to Omnio")
+        )
+    end
   end
 
   defp response_metadata(%{"response" => %{"metadata" => metadata}}) when is_map(metadata),

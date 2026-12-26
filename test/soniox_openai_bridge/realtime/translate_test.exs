@@ -104,18 +104,97 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
       assert Translate.user_hearing(message, item_id: "item_1", started?: true) == []
     end
 
-    test "emits speech_stopped when text is empty and started" do
+    test "emits speech_stopped, committed and empty completed when text is empty and started" do
       assert Translate.user_hearing(%{}, item_id: "item_1", started?: true) == [
                %{
                  "type" => "input_audio_buffer.speech_stopped",
                  "item_id" => "item_1",
                  "audio_end_ms" => 0
+               },
+               %{
+                 "type" => "input_audio_buffer.committed",
+                 "item_id" => "item_1",
+                 "previous_item_id" => nil
+               },
+               %{
+                 "type" => "conversation.item.input_audio_transcription.completed",
+                 "item_id" => "item_1",
+                 "content_index" => 0,
+                 "transcript" => ""
                }
              ]
     end
 
     test "emits nothing when text is empty and not started" do
       assert Translate.user_hearing(%{}, item_id: "item_1") == []
+    end
+  end
+
+  describe "chat_context_text/1" do
+    test "extracts text from a system message content list" do
+      item = %{
+        "role" => "system",
+        "content" => [
+          %{"type" => "input_text", "text" => "one "},
+          %{"type" => "input_text", "text" => "two"}
+        ]
+      }
+
+      assert Translate.chat_context_text(item) == {:ok, "one two"}
+    end
+
+    test "accepts string content and rejects empty or non-system items" do
+      assert Translate.chat_context_text(%{"role" => "system", "content" => "history"}) ==
+               {:ok, "history"}
+
+      assert Translate.chat_context_text(%{
+               "role" => "system",
+               "content" => [%{"type" => "input_text", "text" => "  "}]
+             }) == :error
+
+      assert Translate.chat_context_text(%{"role" => "user", "content" => "hello"}) == :error
+    end
+  end
+
+  describe "chat_context_state_updates/2" do
+    test "splits on UTF-8 codepoint boundaries at 4,000 bytes" do
+      text = String.duplicate("é", 2_001)
+
+      assert {updates, chunks} = Translate.chat_context_state_updates(text)
+      assert chunks == [String.duplicate("é", 2_000), "é"]
+      assert Enum.map(updates, & &1["name"]) == ["chat_context_1", "chat_context_2"]
+      assert Enum.all?(updates, &(&1["type"] == "state"))
+      assert Enum.all?(chunks, &(String.valid?(&1) and byte_size(&1) <= 4_000))
+    end
+
+    test "sends only changed chunks and clears removed names" do
+      previous = ["first", "second", "third"]
+
+      assert {updates, chunks} =
+               Translate.chat_context_state_updates("first changed\nsecond", previous)
+
+      assert chunks == ["first changed\nsecond"]
+
+      assert updates == [
+               %{
+                 "type" => "state",
+                 "name" => "chat_context_1",
+                 "content" => "first changed\nsecond"
+               },
+               %{"type" => "state", "name" => "chat_context_2", "content" => nil},
+               %{"type" => "state", "name" => "chat_context_3", "content" => nil}
+             ]
+
+      assert {[], ["same"]} = Translate.chat_context_state_updates("same", ["same"])
+    end
+
+    test "caps snapshots at 32 state names" do
+      text = String.duplicate("a", 4_000 * 33)
+
+      assert {updates, chunks} = Translate.chat_context_state_updates(text)
+      assert length(updates) == 32
+      assert length(chunks) == 32
+      assert List.last(updates)["name"] == "chat_context_32"
     end
   end
 
@@ -704,6 +783,26 @@ defmodule SonioxOpenaiBridge.Realtime.TranslateTest do
                  "response" => %{"id" => "resp_1", "status" => "cancelled", "output" => []}
                }
              ]
+    end
+  end
+
+  describe "build_create/2 model" do
+    test "maps OpenAI realtime defaults to omnio-v1 and passes other models through" do
+      event = %{"type" => "session.update", "session" => %{"tools" => []}}
+
+      for model <- [
+            nil,
+            "",
+            "gpt-realtime-2.1-mini",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-mini-realtime-preview"
+          ] do
+        assert {:ok, payload} = Translate.build_create(event, model: model)
+        assert payload["model"] == "omnio-v1"
+      end
+
+      assert {:ok, payload} = Translate.build_create(event, model: "omnio-v2")
+      assert payload["model"] == "omnio-v2"
     end
   end
 

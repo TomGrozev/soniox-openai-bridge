@@ -73,13 +73,34 @@ defmodule SonioxOpenaiBridge.RealtimeTest do
     assert create["output_audio_format"] == "pcm_s16le"
     assert create["output_sample_rate"] == 24_000
     assert create["max_duration_ms"] == @default_max_call_duration_ms
-    assert create["tool_choice"] == "auto"
+    refute Map.has_key?(create, "tool_choice")
 
     send(omnio, {:fake_send, %{"type" => "interaction_ready"}})
 
     assert_receive {:realtime_client, ^client, {:text, session_updated}}, 2_000
     assert session_updated["type"] == "session.updated"
     assert session_updated["session"] == session
+  end
+
+  test "a custom model query parameter is passed to Omnio create" do
+    enable_realtime()
+    _fake = start_fake_omnio()
+    client = connect_client(model: "omnio-v2")
+
+    assert_receive {:realtime_client, ^client, {:text, %{"type" => "session.created"} = created}},
+                   2_000
+
+    assert created["session"]["model"] == "omnio-v2"
+    assert_receive {:fake_omnio_websocket_connected, omnio}, 2_000
+
+    assert :ok =
+             RealtimeClient.send_event(client, %{
+               "type" => "session.update",
+               "session" => %{"instructions" => "Hello", "tools" => []}
+             })
+
+    assert_receive {:fake_omnio_websocket_frame, ^omnio, [opcode: :text], create_json}, 2_000
+    assert JSON.decode!(create_json)["model"] == "omnio-v2"
   end
 
   test "an unknown voice falls back to config.omnio_voice" do

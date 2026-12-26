@@ -25,6 +25,11 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
                }
              })
 
+    [ack_created, ack_done] = recv_client_events(client, 2)
+    assert ack_created["type"] == "response.created"
+    assert ack_done["type"] == "response.done"
+    refute Map.has_key?(ack_created["response"], "metadata")
+
     cases = [
       {"call_done", "completed", "the answer", "result", "the answer", "error"},
       {"call_fail", "failed", "boom", "error", "boom", "result"},
@@ -230,10 +235,15 @@ defmodule SonioxOpenaiBridge.RealtimeToolsTest do
     refute_receive {:realtime_client, ^client, {:text, %{"type" => "response.done"}}}, 100
   end
 
-  test "response.create is not answered and tool calls carry the last transcribed input item" do
+  test "response.create is acknowledged without an Omnio message and tool calls carry the last transcribed input item" do
     {client, omnio} = ready_call()
 
     assert :ok = RealtimeClient.send_event(client, %{"type" => "response.create"})
+
+    assert Enum.map(recv_client_events(client, 2), & &1["type"]) == [
+             "response.created",
+             "response.done"
+           ]
 
     assert :ok =
              RealtimeClient.send_event(client, %{

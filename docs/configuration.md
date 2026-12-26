@@ -75,4 +75,7 @@ mix run --no-halt
 ```
 
 With Omnio configured, a Realtime URL looks like
-`ws://localhost:8099/v1/realtime?model=<omnio model>`.
+`ws://localhost:8099/v1/realtime?model=omnio-v1`. Open WebUI's default OpenAI
+realtime model names (`gpt-realtime*`, `gpt-4o-realtime*`,
+`gpt-4o-mini-realtime*`) also map to `omnio-v1`, so Open WebUI can keep its
+default model parameter; see [api.md](api.md#get-v1realtime).

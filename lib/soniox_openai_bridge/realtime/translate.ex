@@ -13,6 +13,9 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
 
   @omnio_voices ["Emma", "Maya"]
   @max_instructions_and_tools 32_000
+  @max_state_content_bytes 4_000
+  @max_chat_context_names 32
+  @owui_default_model_prefixes ["gpt-realtime", "gpt-4o-realtime", "gpt-4o-mini-realtime"]
 
   @doc """
   Builds the `session.created` event sent when the client socket opens.
@@ -38,7 +41,24 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   end
 
   @doc """
-  Builds the `session.updated` event that echoes the first `session.update` session.
+  Builds an empty response for a client `response.create` that Omnio does not act on.
+
+  Open WebUI blocks further client commands until it sees `response.created` or
+  `response.done` for the response it requested.
+  """
+  @spec response_ack(String.t()) :: [event()]
+  def response_ack(resp_id) do
+    [
+      %{"type" => "response.created", "response" => base_response(resp_id)},
+      %{
+        "type" => "response.done",
+        "response" => %{"id" => resp_id, "status" => "completed", "output" => []}
+      }
+    ]
+  end
+
+  @doc """
+  Builds `session.updated` event that echoes the first `session.update` session.
   """
   @spec session_updated(map()) :: event()
   def session_updated(session) do
@@ -85,9 +105,11 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
 
   Instructions pass through unchanged. A `generate_chat_completion` function tool gets
   `timeout_seconds` from `:tool_timeout_s` (default 600); other tools pass through
-  unchanged. Tool choice is `auto`, opening is `user`, audio is 24 kHz `pcm_s16le`
-  both ways, and the duration cap is applied. An unknown voice uses `:default_voice`.
-  Instructions plus tools over 32,000 characters give an error event.
+  unchanged. The model from `:model` defaults to `omnio-v1`; Open WebUI's default
+  OpenAI realtime model names also map to `omnio-v1`, while other models pass through.
+  Opening is `user`, audio is 24 kHz `pcm_s16le` both ways, and the duration cap is
+  applied. An unknown voice uses `:default_voice`. Instructions plus tools over
+  32,000 characters give an error event.
   """
   @spec build_create(event(), keyword()) :: {:ok, map()} | {:error, error_event()}
   def build_create(session_update, opts \\ []) do
@@ -207,6 +229,49 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
           "transcript" => text_value(message, "text")
         }
       ]
+  end
+
+  @doc """
+  Extracts the text from an Open WebUI chat snapshot system message item.
+  """
+  @spec chat_context_text(map()) :: {:ok, String.t()} | :error
+  def chat_context_text(%{"role" => "system", "content" => content}) do
+    text = item_content_text(content)
+
+    if String.trim(text) == "", do: :error, else: {:ok, text}
+  end
+
+  def chat_context_text(_item), do: :error
+
+  @doc """
+  Maps a chat snapshot to Omnio `state` updates.
+
+  Text is split into at most 32 entries of at most 4,000 UTF-8 bytes each, named
+  `chat_context_1` and up. Only chunks that changed from `previous_chunks` are sent,
+  and entries that no longer exist are cleared with `nil`. Returns the updates and
+  the new chunk list.
+  """
+  @spec chat_context_state_updates(String.t(), [String.t()]) :: {[map()], [String.t()]}
+  def chat_context_state_updates(text, previous_chunks \\ [])
+      when is_binary(text) and is_list(previous_chunks) do
+    chunks =
+      text
+      |> utf8_chunks(@max_state_content_bytes)
+      |> Enum.take(@max_chat_context_names)
+
+    updates =
+      chunks
+      |> Enum.with_index(1)
+      |> Enum.flat_map(fn {chunk, index} ->
+        if Enum.at(previous_chunks, index - 1) == chunk do
+          []
+        else
+          [chat_context_state(index, chunk)]
+        end
+      end)
+
+    clears = chat_context_clears(length(chunks), length(previous_chunks))
+    {updates ++ clears, chunks}
   end
 
   @doc """
@@ -576,7 +641,7 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
   defp text_or_empty(_text), do: ""
 
   defp hearing_events("", _item_id, false), do: []
-  defp hearing_events("", item_id, true), do: [speech_stopped(item_id)]
+  defp hearing_events("", item_id, true), do: user_input(%{}, item_id, true)
   defp hearing_events(_text, _item_id, true), do: []
   defp hearing_events(_text, item_id, false), do: [speech_started(item_id)]
 
@@ -678,10 +743,59 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
     end
   end
 
+  defp item_content_text(text) when is_binary(text), do: text
+
+  defp item_content_text(parts) when is_list(parts) do
+    parts
+    |> Enum.map(&map_get(&1, "text"))
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join()
+  end
+
+  defp item_content_text(_content), do: ""
+
+  defp chat_context_state(index, content) do
+    %{"type" => "state", "name" => "chat_context_#{index}", "content" => content}
+  end
+
+  defp chat_context_clears(last_chunk, previous_count) when last_chunk < previous_count do
+    Enum.map((last_chunk + 1)..previous_count, &chat_context_state(&1, nil))
+  end
+
+  defp chat_context_clears(_last_chunk, _previous_count), do: []
+
+  defp utf8_chunks("", _limit), do: []
+  defp utf8_chunks(text, limit), do: do_utf8_chunks(text, limit, 0, [], [])
+
+  defp do_utf8_chunks("", _limit, _size, current, chunks) do
+    Enum.reverse([current |> Enum.reverse() |> IO.iodata_to_binary() | chunks])
+  end
+
+  defp do_utf8_chunks(text, limit, size, current, chunks) do
+    {codepoint, rest} = String.next_codepoint(text)
+
+    if size > 0 and size + byte_size(codepoint) > limit do
+      chunk = current |> Enum.reverse() |> IO.iodata_to_binary()
+      do_utf8_chunks(text, limit, 0, [], [chunk | chunks])
+    else
+      do_utf8_chunks(rest, limit, size + byte_size(codepoint), [codepoint | current], chunks)
+    end
+  end
+
+  defp omnio_model(model) when is_binary(model) do
+    if model != "" and not String.starts_with?(model, @owui_default_model_prefixes) do
+      model
+    else
+      "omnio-v1"
+    end
+  end
+
+  defp omnio_model(_model), do: "omnio-v1"
+
   defp create_payload(instructions, tools, voice, opts) do
     %{
       "type" => "create",
-      "model" => opts[:model] || "omnio-v1",
+      "model" => omnio_model(opts[:model]),
       "instructions" => instructions,
       "voice" => voice,
       "opening" => %{"mode" => "user"},
@@ -691,8 +805,7 @@ defmodule SonioxOpenaiBridge.Realtime.Translate do
       "output_audio_format" => "pcm_s16le",
       "output_sample_rate" => 24_000,
       "max_duration_ms" => opts[:max_duration_ms] || 7_200_000,
-      "tools" => inject_tool_timeout(tools, opts),
-      "tool_choice" => "auto"
+      "tools" => inject_tool_timeout(tools, opts)
     }
   end
 

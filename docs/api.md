@@ -69,8 +69,10 @@ Refusals, before the upgrade:
 - `503` when `SONIOX_OMNIO_API_KEY` is not set (realtime disabled).
 - `429` when `SONIOX_OMNIO_MAX_CALLS` calls are already active.
 
-The Omnio model is taken from the `model` query parameter (defaulting to
-`omnio-v1`).
+The Omnio model is taken from the `model` query parameter. It defaults to
+`omnio-v1`; Open WebUI's OpenAI realtime defaults (`gpt-realtime*`,
+`gpt-4o-realtime*`, `gpt-4o-mini-realtime*`) also map to `omnio-v1`, and any
+other model name is passed through unchanged to Omnio.
 
 ### Client events handled
 
@@ -78,10 +80,11 @@ The Omnio model is taken from the `model` query parameter (defaulting to
 | --- | --- |
 | `session.update` | Validated (including 24 kHz PCM16 input/output formats, or `unsupported_audio_format`), then sent to Omnio as an interaction `create`. Accepted once; a second `session.update` gets the error `session_already_configured`. The requested voice is used only when it is one Omnio supports (`Emma`, `Maya`), otherwise the configured `SONIOX_OMNIO_VOICE` applies (logged as a voice fallback). |
 | `input_audio_buffer.append` | Base64 PCM16 audio is decoded and forwarded to Omnio in bounded frames; invalid base64 gets the error `invalid_audio`. |
-| `conversation.item.create` | A `function_call_output` item completes a pending tool call (see below); other items are ignored. |
+| `conversation.item.create` | A `function_call_output` item completes a pending tool call (see below). A `system` message is Open WebUI's chat snapshot: its text is forwarded as Omnio `state` entries named `chat_context_1` up to `chat_context_32`, each at most 4,000 UTF-8 bytes (longer snapshots are cut). Only changed entries are sent; removed entries are cleared with `nil` content. Other items are ignored, as is `conversation.item.delete`, because the next snapshot replaces the state. |
 | `conversation.item.truncate` | Corrects the played position reported to Omnio for that item. |
 | `response.cancel` | Cuts the active Omnio output. |
-| `response.create` | No response is triggered; Omnio owns turn-taking (ADR 0001). Its `response.metadata` is copied onto the next bridge-made `response.created`, with the latest transcribed `input_item_id` on tool calls. |
+| `response.create` | Acknowledged with an empty `response.created` and `response.done` so Open WebUI can send its next command; Omnio still owns turn-taking (ADR 0001). Its `response.metadata` is copied onto the next Omnio-backed `response.created`, with the latest transcribed `input_item_id` on tool calls. |
+| `input_audio_buffer.clear` | Ignored: Omnio has no input-buffer clear operation, so audio already streamed to Omnio can still be finalized after a mute. |
 | other events | Ignored, logged at debug level. |
 
 Omnio's spoken outputs map to `response.created`, `response.output_item.added`,
@@ -89,7 +92,10 @@ Omnio's spoken outputs map to `response.created`, `response.output_item.added`,
 `response.output_item.done` and `response.done`, using bridge-generated IDs.
 Omnio's user speech events map to `input_audio_buffer.speech_started`,
 `input_audio_buffer.speech_stopped`, `input_audio_buffer.committed` and
-`conversation.item.input_audio_transcription.completed`.
+`conversation.item.input_audio_transcription.completed`. An empty `user_hearing`
+after speech started (Omnio retracting its transcript) emits `speech_stopped`,
+`committed` and a completed transcription with an empty transcript, so Open
+WebUI clears its speaking state and playback gate.
 
 ### Tools
 
