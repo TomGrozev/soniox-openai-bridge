@@ -35,6 +35,8 @@ on:
       - ".tool-versions"
       - ".grype.yaml"
       - "scripts/image-version.sh"
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -46,26 +48,69 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      publish: ${{ steps.version.outputs.publish }}
+      channel: ${{ steps.version.outputs.channel }}
+      image_ref: ${{ steps.version.outputs.image_ref }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve and validate version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
-            version=$(scripts/image-version.sh "${GITHUB_REF#refs/tags/}")
+          if [ "${REF#refs/tags/}" != "$REF" ]; then
+            version=$(scripts/image-version.sh "${REF#refs/tags/}")
           else
             version=$(scripts/image-version.sh)
           fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse --short=7 HEAD)
+
+          publish=false
+          channel=none
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            publish=true
+            channel=nightly
+          elif [ "${REF#refs/tags/v}" != "$REF" ]; then
+            publish=true
+            channel=release
+          fi
+
+          if [ "$publish" = "true" ]; then
+            image_ref="ghcr.io/tomgrozev/soniox-openai-bridge:sha-${sha}"
+          else
+            image_ref="soniox-openai-bridge:${version}"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "sha=${sha}"
+            echo "publish=${publish}"
+            echo "channel=${channel}"
+            echo "image_ref=${image_ref}"
+          } >> "$GITHUB_OUTPUT"
           echo "Version: ${version}"
+          echo "SHA: ${sha}"
+          echo "Publish: ${publish} (${channel})"
+          echo "Image: ${image_ref}"
 
   build-scan:
     name: Build and scan
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Needed only on publish events to push the sha-<short> candidate that
+      # the smoke test and Grype gate scan before promotion.
+      packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        if: ${{ needs.version.outputs.publish == 'true' }}
+        uses: docker/setup-qemu-action@v4
 
       - uses: docker/setup-buildx-action@v4
 
@@ -74,9 +119,40 @@ jobs:
         with:
           dockerfile: Dockerfile
 
-      # Build amd64 locally (never pushed) so the image exists for the smoke
-      # test and Grype gate. Publishing happens only in the `publish` job.
-      - name: Build image (local, for scan)
+      - name: Log in to GHCR
+        if: ${{ needs.version.outputs.publish == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish events (release tags and nightly schedule) push a candidate
+      # tagged only with its commit-addressed sha-<short>. The publish job
+      # promotes this exact image only after the smoke test and Grype gate
+      # pass, so release/nightly tags never point at an unscanned build.
+      # Tradeoff: the sha candidate exists before the gate runs; a failed gate
+      # leaves only the sha-tagged candidate, never a release/nightly tag.
+      - name: Build and push candidate image
+        if: ${{ needs.version.outputs.publish == 'true' }}
+        uses: docker/bake-action@v7
+        env:
+          IMAGE: ghcr.io/tomgrozev/soniox-openai-bridge
+          TAG: sha-${{ needs.version.outputs.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+        with:
+          files: docker-bake.hcl
+          targets: image-all
+          push: true
+          set: |
+            *.cache-from=type=gha,scope=image
+            *.cache-to=type=gha,mode=max,scope=image
+
+      # PRs, master pushes, and branch dispatches build a local image tagged
+      # soniox-openai-bridge:<version> for the same smoke and scan gates.
+      # They only read the shared GHA cache; publishing never happens here.
+      - name: Build local image
+        if: ${{ needs.version.outputs.publish != 'true' }}
         uses: docker/bake-action@v7
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -86,15 +162,19 @@ jobs:
           load: true
           set: |
             *.platform=linux/amd64
+            *.cache-from=type=gha,scope=image
 
       - name: Smoke-test image with read-only root filesystem
         env:
-          VERSION: ${{ needs.version.outputs.version }}
+          IMAGE_REF: ${{ needs.version.outputs.image_ref }}
+          PUBLISH: ${{ needs.version.outputs.publish }}
         run: |
           set -euo pipefail
-          image="soniox-openai-bridge:${VERSION}"
-          container=$(docker run --read-only --tmpfs /tmp \
-            -e SONIOX_API_KEY=test -d "$image")
+          if [ "$PUBLISH" = "true" ]; then
+            docker pull --platform linux/amd64 "$IMAGE_REF"
+          fi
+          container=$(docker run --platform linux/amd64 --read-only --tmpfs /tmp \
+            -e SONIOX_API_KEY=test -d "$IMAGE_REF")
           cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
 
@@ -122,7 +202,7 @@ jobs:
         with:
           grype-version: "v0.114.0"
           config: .grype.yaml
-          image: soniox-openai-bridge:${{ needs.version.outputs.version }}
+          image: ${{ needs.version.outputs.image_ref }}
           severity-cutoff: high
           fail-build: true
           output-format: table
@@ -143,15 +223,14 @@ jobs:
   publish:
     name: Publish image
     needs: [version, build-scan]
-    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ needs.version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@v7
 
-      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
@@ -161,26 +240,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/tomgrozev/soniox-openai-bridge
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ needs.version.outputs.version }}
-            type=sha,prefix=sha-
-
-      - name: Build and push (multi-arch, via bake)
-        uses: docker/bake-action@v7
+      # Never rebuild here: the sha-<short> candidate already passed the smoke
+      # test and Grype gate in build-scan, so we promote that exact image by
+      # manifest reference only (no build, no new layers).
+      - name: Promote scanned candidate image
         env:
+          CHANNEL: ${{ needs.version.outputs.channel }}
           VERSION: ${{ needs.version.outputs.version }}
-        with:
-          files: |
-            docker-bake.hcl
-            cwd://${{ steps.meta.outputs.bake-file }}
-          targets: image-all
-          push: true
-          set: |
-            *.cache-from=type=gha
-            *.cache-to=type=gha,mode=max
+          SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/tomgrozev/soniox-openai-bridge"
+          candidate="${image}:sha-${SHA}"
+
+          if [ "$CHANNEL" = "release" ]; then
+            major_minor="${VERSION%.*}"
+            docker buildx imagetools create \
+              --tag "${image}:${VERSION}" \
+              --tag "${image}:${major_minor}" \
+              --tag "${image}:latest" \
+              "$candidate"
+          elif [ "$CHANNEL" = "nightly" ]; then
+            # Nightly is a moving tag only; it must never update `latest`.
+            docker buildx imagetools create \
+              --tag "${image}:nightly" \
+              "$candidate"
+          else
+            echo "unexpected publish channel: ${CHANNEL}" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        if: ${{ needs.version.outputs.channel == 'release' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping"
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes
+          fi

@@ -3,8 +3,11 @@
 This image packages the soniox-openai-bridge Elixir release onto Chainguard's
 Wolfi base. It runs as a non-root user (UID 65532) with a read-only root
 filesystem, and base image and dependency updates are managed by Renovate. It
-is scanned on pull requests by the path-filtered image workflow with
-[Grype](https://github.com/anchore/grype) (severity cutoff `high`).
+is scanned with [Grype](https://github.com/anchore/grype) (severity cutoff
+`high`) on every image workflow run: pull requests, master pushes, release
+tags and the nightly schedule. Release and nightly images are published only
+after the scan passes, because publishing promotes the already-scanned
+candidate image (see [docs/releasing.md](./docs/releasing.md)).
 
 ## TL;DR
 All `High`/`Critical` findings reported by Grype should be reviewed. Findings
